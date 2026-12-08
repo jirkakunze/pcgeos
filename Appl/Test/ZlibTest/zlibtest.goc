@@ -1,0 +1,1561 @@
+/********************************************************************
+ *
+ * PROJECT:     ZlibTest
+ * FILE:        zlibtest.goc
+ *
+ * AUTHOR:      Claude/jkunze, 12/2026
+ *
+ * REVISION HISTORY:
+ *      Date        Name            Description
+ *      ----        ----            -----------
+ *      12/06/26    Claude/jkunze   Initial version
+ *
+ * DESCRIPTION:
+ *   Regression test and benchmark for the zlib library.
+ *
+ *   "Run Tests" does these checks:
+ *     - Round trip: generated data goes through deflate and directly
+ *       into inflate, in small steps. The test compares length and
+ *       CRC-32 of the plain data with the inflate output.
+ *     - Reference streams: streams made by the host zlib (see
+ *       ztref.goc) are decoded and checked.
+ *   "Run gz" (separate, see MSG_ZT_RUN_GZ):
+ *     - gz* file: gzwrite, gzputs and gzputc write
+ *       DOCUMENT\ZTEST.GZ, gzread, gzgets and gzgetc read it back.
+ *       The file stays, thus "gzip -t" on the host can check it.
+ *   Some checks can not pass with the GEOS build configuration of
+ *   zlib (local.mk: MAX_WBITS 14, MAX_MEM_LEVEL 7). inflateInit() then
+ *   uses a 16 KB window, and deflateInit2() refuses memLevel 8. The
+ *   log shows these checks as XFAIL with each zlib version. The same
+ *   streams with inflateInit2(15) must pass.
+ *
+ *   "Run Benchmark" measures deflate (level 1, 9 and 6), inflate with
+ *   inflateInit, inflate with inflateInit2 (window 15), crc32 and
+ *   adler32. It also shows the change of the largest free heap block
+ *   while a stream is open.
+ *
+ *   "Run Memory" sends data through deflate and inflate with a
+ *   counting zalloc/zfree. It logs the number of allocations, the peak
+ *   of allocated bytes and the largest block for each stream.
+ *
+ *   "Run Errors" logs the return code and z->msg of bad parameters
+ *   and bad streams (zterr.c). The log is the reference for later
+ *   zlib versions: they must give the same codes.
+ *
+ *   Use the NC build for benchmark values. The EC build is much
+ *   slower.
+ *
+ *   Each log line also goes to DOCUMENT\ZTLOG.TXT (appended). "Clear
+ *   Log" deletes the text and the file.
+ *
+ *******************************************************************/
+
+/********************************************************************
+ *      Include files
+ *******************************************************************/
+@include <stdapp.goh>
+#include <ec.h>
+#include <timer.h>
+#include <sysstats.h>
+#include <stdarg.h>
+#include <Ansi/stdio.h>
+#include <Ansi/string.h>
+#include <Ansi/stdlib.h>
+#include <zlib.h>
+#include "zlibtest.h"
+
+/********************************************************************
+ *      Constants
+ *******************************************************************/
+
+/* Size of each of the three work buffers (in, mid, out). */
+#define ZT_CHUNK_MAX        4096
+
+/* Start value of the data generator. */
+#define ZT_SEED             0x1234ABCDUL
+
+/* gz* file test: file name (in SP_DOCUMENT) and plain data length. */
+#define ZT_GZ_NAME          "ZTEST.GZ"
+#define ZT_GZ_LEN           20000UL
+
+/* Benchmark: plain data size, size of the buffer for the compressed
+   data, and number of rounds for each measurement. The sizes are small
+   for the real mode heap (text data gives about 4 KB at level 1). The
+   compressed data block also holds the ZT_CHUNK_MAX output buffer. */
+#define ZT_BENCH_PLAIN      16000U
+#define ZT_BENCH_COMP_MAX   8000U
+#define ZT_DEF_ROUNDS       16
+#define ZT_INF_ROUNDS       128
+#define ZT_CRC_ROUNDS       256
+
+/* Ticks per second of TimerGetCount. */
+#define ZT_TICKS_PER_SEC    60UL
+
+/* Log line buffer size (on the stack, keep it small). */
+#define ZT_LINE_MAX         160
+
+/* Log file in SP_DOCUMENT (DOS name, thus the host can read it). */
+#define ZT_LOG_NAME         "ZTLOG.TXT"
+
+/* Kinds of generated data. */
+typedef enum {
+    ZTK_TEXT,
+    ZTK_RANDOM,
+    ZTK_ZEROS
+} ZTKind;
+
+/********************************************************************
+ *      Types
+ *******************************************************************/
+
+/*
+ * Work buffers. They are in one movable block, that is locked only
+ * while a test or benchmark runs.
+ */
+typedef struct {
+    byte    ZTW_in[ZT_CHUNK_MAX];
+    byte    ZTW_mid[ZT_CHUNK_MAX];
+    byte    ZTW_out[ZT_CHUNK_MAX];
+} ZTWork;
+
+/*
+ * State of the data generator.
+ */
+typedef struct {
+    dword   ZTG_seed;
+    word    ZTG_kind;
+    word    ZTG_word;       /* index of the current word (ZTK_TEXT) */
+    word    ZTG_pos;        /* position in the current word (ZTK_TEXT) */
+} ZTGen;
+
+/*
+ * One round-trip test case.
+ */
+typedef struct {
+    word    ZTC_kind;       /* ZTKind */
+    dword   ZTC_len;        /* length of the plain data */
+    sword   ZTC_level;      /* deflate level */
+    sword   ZTC_defBits;    /* 0 = deflateInit, else deflateInit2 */
+    sword   ZTC_defMem;     /* memLevel for deflateInit2 */
+    sword   ZTC_infBits;    /* 0 = inflateInit, else inflateInit2 */
+    word    ZTC_chunk;      /* buffer size for each step */
+    Boolean ZTC_oldFails;   /* the build configuration can not do this */
+} ZTCase;
+
+/*
+ * Counters for one test run.
+ */
+typedef struct {
+    word    ZTS_pass;
+    word    ZTS_fail;
+    word    ZTS_xfail;
+} ZTStats;
+
+/*
+ * Counters of the counting allocator for one stream. zlib gives a
+ * pointer to this structure as opaque to ZTCountAlloc and ZTCountFree.
+ */
+typedef struct {
+    word    ZTM_allocs;     /* number of zalloc calls that gave memory */
+    word    ZTM_frees;      /* number of zfree calls */
+    word    ZTM_fails;      /* number of zalloc calls that gave Z_NULL */
+    word    ZTM_maxBlock;   /* largest block that zlib asked for */
+    dword   ZTM_cur;        /* bytes that are allocated now */
+    dword   ZTM_peak;       /* largest value of ZTM_cur */
+} ZTMemCount;
+
+/********************************************************************
+ *      Data
+ *******************************************************************/
+
+/*
+ * Words for ZTK_TEXT. A two-dimensional array has no pointers, thus
+ * it needs no relocation. With -zc (local.mk) all constant data is in
+ * the code resource and is used only by code in this file.
+ */
+static const char ztWords[16][8] = {
+    "the", "geos", "window", "stream", "block", "data", "of", "and",
+    "inflate", "deflate", "memory", "handle", "to", "a", "segment", "buffer"
+};
+
+/*
+ * Round-trip test cases. The first 20 cases are all data kinds with
+ * the levels 0, 1, 6 and 9.
+ */
+static const ZTCase ztCases[] = {
+    /* kind        len      lvl defBits mem infBits chunk oldFails */
+    { ZTK_TEXT,    40000UL, 0,  0,      0,  0,      2048, FALSE },
+    { ZTK_TEXT,    40000UL, 1,  0,      0,  0,      2048, FALSE },
+    { ZTK_TEXT,    40000UL, 6,  0,      0,  0,      2048, FALSE },
+    { ZTK_TEXT,    40000UL, 9,  0,      0,  0,      2048, FALSE },
+    { ZTK_RANDOM,  20000UL, 0,  0,      0,  0,      2048, FALSE },
+    { ZTK_RANDOM,  20000UL, 1,  0,      0,  0,      2048, FALSE },
+    { ZTK_RANDOM,  20000UL, 6,  0,      0,  0,      2048, FALSE },
+    { ZTK_RANDOM,  20000UL, 9,  0,      0,  0,      2048, FALSE },
+    { ZTK_ZEROS,  100000UL, 0,  0,      0,  0,      2048, FALSE },
+    { ZTK_ZEROS,  100000UL, 1,  0,      0,  0,      2048, FALSE },
+    { ZTK_ZEROS,  100000UL, 6,  0,      0,  0,      2048, FALSE },
+    { ZTK_ZEROS,  100000UL, 9,  0,      0,  0,      2048, FALSE },
+    { ZTK_TEXT,        0UL, 0,  0,      0,  0,      2048, FALSE },
+    { ZTK_TEXT,        0UL, 1,  0,      0,  0,      2048, FALSE },
+    { ZTK_TEXT,        0UL, 6,  0,      0,  0,      2048, FALSE },
+    { ZTK_TEXT,        0UL, 9,  0,      0,  0,      2048, FALSE },
+    { ZTK_TEXT,        1UL, 0,  0,      0,  0,      2048, FALSE },
+    { ZTK_TEXT,        1UL, 1,  0,      0,  0,      2048, FALSE },
+    { ZTK_TEXT,        1UL, 6,  0,      0,  0,      2048, FALSE },
+    { ZTK_TEXT,        1UL, 9,  0,      0,  0,      2048, FALSE },
+    /* Streaming edge cases: one byte for each step. */
+    { ZTK_TEXT,     6000UL, 6,  0,      0,  0,      1,    FALSE },
+    { ZTK_RANDOM,   3000UL, 1,  0,      0,  0,      1,    FALSE },
+    /* Raw streams as MiniZip uses them. */
+    { ZTK_TEXT,    40000UL, 6,  -14,    7,  -15,    2048, FALSE },
+    /* Large buffers as PngLib and MiniZip use them. */
+    { ZTK_TEXT,    70000UL, 6,  0,      0,  15,     4096, FALSE },
+    /* Stock zlib defaults (window 15, memLevel 8). */
+    { ZTK_TEXT,    40000UL, 6,  15,     8,  15,     2048, TRUE  }
+};
+
+#define ZT_NUM_CASES    (sizeof(ztCases) / sizeof(ztCases[0]))
+
+/*
+ * Memory cases. They show the allocations of the callers (PngLib:
+ * deflateInit and inflateInit2 15, MiniZip: raw streams), of the
+ * smallest parameters and of the three block types (100 bytes text
+ * gives fixed codes, random data gives stored blocks). The long text
+ * case has many blocks and shows the allocations for each block.
+ * The smallest case uses windowBits 9 (see the comment at the case).
+ */
+static const ZTCase ztMemCases[] = {
+    /* kind        len      lvl defBits mem infBits chunk oldFails */
+    { ZTK_TEXT,    40000UL, 6,  0,      0,  15,     2048, FALSE },
+    { ZTK_TEXT,    40000UL, 1,  0,      0,  15,     2048, FALSE },
+    { ZTK_TEXT,    40000UL, 9,  0,      0,  15,     2048, FALSE },
+    { ZTK_TEXT,    40000UL, 6,  -14,    7,  -15,    2048, FALSE },
+    { ZTK_TEXT,    40000UL, 6,  12,     4,  12,     2048, FALSE },
+    /* ATTENTION: windowBits 9, not 8: deflate of zlib 1.1 with
+       windowBits 8 destroys memory (MAX_DIST is negative). Known limit
+       of zlib 1.1, see phase 2 of the zlib work. */
+    { ZTK_TEXT,    40000UL, 6,  9,      1,  9,      2048, FALSE },
+    { ZTK_TEXT,      100UL, 6,  0,      0,  15,     2048, FALSE },
+    { ZTK_RANDOM,  20000UL, 6,  0,      0,  15,     2048, FALSE },
+    { ZTK_TEXT,   200000UL, 6,  0,      0,  15,     2048, FALSE }
+};
+
+#define ZT_NUM_MEM_CASES    (sizeof(ztMemCases) / sizeof(ztMemCases[0]))
+
+static const char ztKindNames[] = "text\0rand\0zero";
+
+/********************************************************************
+ *      Class definitions
+ *******************************************************************/
+
+@class ZTProcessClass, GenProcessClass;
+    @message void MSG_ZT_RUN_TESTS();
+    @message void MSG_ZT_RUN_BENCH();
+    @message void MSG_ZT_CLEAR_LOG();
+    @message void MSG_ZT_RUN_MEMORY();
+    @message void MSG_ZT_RUN_ERRORS();
+    @message void MSG_ZT_RUN_GZ();
+@endc;
+
+@classdecl ZTProcessClass, neverSaved;
+
+/********************************************************************
+ *      UI objects
+ *******************************************************************/
+
+@start AppResource;
+
+@object GenApplicationClass ZTApp = {
+    GI_visMoniker = list { @ZTTextMoniker };
+    GI_comp = @ZTPrimary;
+    gcnList(MANUFACTURER_ID_GEOWORKS, GAGCNLT_WINDOWS) = @ZTPrimary;
+}
+
+@visMoniker ZTTextMoniker = "Zlib Test";
+
+@end AppResource;
+
+@start Interface;
+
+@object GenPrimaryClass ZTPrimary = {
+    GI_comp = @ZTButtons, @ZTLog;
+    HINT_SIZE_WINDOW_AS_RATIO_OF_PARENT = {
+        SWSS_RATIO | PCT_70, SWSS_RATIO | PCT_70
+    };
+}
+
+@object GenInteractionClass ZTButtons = {
+    GI_comp = @ZTRunTests, @ZTRunBench, @ZTRunMemory, @ZTRunErrors,
+              @ZTRunGz, @ZTClear;
+    HINT_ORIENT_CHILDREN_HORIZONTALLY;
+}
+
+@object GenTriggerClass ZTRunTests = {
+    GI_visMoniker = 'T', "Run Tests";
+    GTI_destination = process;
+    GTI_actionMsg = MSG_ZT_RUN_TESTS;
+}
+
+@object GenTriggerClass ZTRunBench = {
+    GI_visMoniker = 'B', "Run Benchmark";
+    GTI_destination = process;
+    GTI_actionMsg = MSG_ZT_RUN_BENCH;
+}
+
+@object GenTriggerClass ZTRunMemory = {
+    GI_visMoniker = 'M', "Run Memory";
+    GTI_destination = process;
+    GTI_actionMsg = MSG_ZT_RUN_MEMORY;
+}
+
+@object GenTriggerClass ZTRunErrors = {
+    GI_visMoniker = 'E', "Run Errors";
+    GTI_destination = process;
+    GTI_actionMsg = MSG_ZT_RUN_ERRORS;
+}
+
+@object GenTriggerClass ZTRunGz = {
+    GI_visMoniker = 'g', "Run gz";
+    GTI_destination = process;
+    GTI_actionMsg = MSG_ZT_RUN_GZ;
+}
+
+@object GenTriggerClass ZTClear = {
+    GI_visMoniker = 'C', "Clear Log";
+    GTI_destination = process;
+    GTI_actionMsg = MSG_ZT_CLEAR_LOG;
+}
+
+@object GenTextClass ZTLog = {
+    GI_attrs = @default | GA_READ_ONLY | GA_TARGETABLE;
+    GTXI_attrs = @default | GTA_INIT_SCROLLING;
+    GTXI_text = "";
+    ATTR_GEN_TEXT_SELECTABLE;
+    HINT_EXPAND_WIDTH_TO_FIT_PARENT;
+    HINT_EXPAND_HEIGHT_TO_FIT_PARENT;
+}
+
+@end Interface;
+
+/********************************************************************
+ *      Log routines
+ *******************************************************************/
+
+/*
+ * ATTENTION: The log text is English diagnostic output of a test
+ * application and is not localized. Known limit: a line must be
+ * shorter than ZT_LINE_MAX characters. Upgrade path: move the format
+ * strings to a Strings resource if the app becomes a user tool.
+ * zterr.c also calls this routine. The format string can be in the code
+ * resource of the caller, because that resource stays locked while the
+ * caller runs.
+ */
+void _cdecl
+ZTLogF(const char *fmt, ...)
+{
+    char        line[ZT_LINE_MAX];
+    va_list     args;
+    FileHandle  fh;
+    word        len;
+
+    va_start(args, fmt);
+    vsprintf(line, fmt, args);
+    va_end(args);
+
+    len = strlen(line);
+    EC_ERROR_IF(len >= ZT_LINE_MAX - 2, -1);
+
+    /*
+     * Append the line to the log file. The file is opened and closed
+     * for each line, thus the lines before a crash stay in the file.
+     */
+    FilePushDir();
+    FileSetStandardPath(SP_DOCUMENT);
+    fh = FileCreate(ZT_LOG_NAME, FILE_CREATE_NO_TRUNCATE | FCF_NATIVE |
+                    FILE_ACCESS_W | FILE_DENY_W, FILE_ATTR_NORMAL);
+    if (fh != NullHandle) {
+        strcpy(line + len, "\r\n");
+        FilePos(fh, 0, FILE_POS_END);
+        FileWrite(fh, line, len + 2, FALSE);
+        FileClose(fh, FALSE);
+    }
+    FilePopDir();
+
+    line[len] = '\r';
+    line[len + 1] = '\0';
+    @call ZTLog::MSG_VIS_TEXT_APPEND_PTR(line, 0);
+}
+
+/*
+ * Write the value tenths / 10 with one decimal place to buf.
+ */
+static void
+ZTFormatTenths(char *buf, dword tenths)
+{
+    sprintf(buf, "%lu.%lu", tenths / 10UL, tenths % 10UL);
+}
+
+/********************************************************************
+ *      Data generator
+ *******************************************************************/
+
+static void
+ZTGenInit(ZTGen *genP, word kind, dword seed)
+{
+    genP->ZTG_seed = seed;
+    genP->ZTG_kind = kind;
+    genP->ZTG_word = 0;
+    genP->ZTG_pos = 0;
+}
+
+/*
+ * 32-bit LCG. Return 15 bits.
+ */
+static word
+ZTRand(ZTGen *genP)
+{
+    genP->ZTG_seed = genP->ZTG_seed * 1103515245UL + 12345UL;
+    return (word)((genP->ZTG_seed >> 16) & 0x7FFF);
+}
+
+static byte
+ZTGenByte(ZTGen *genP)
+{
+    const char *wordP;
+
+    switch (genP->ZTG_kind) {
+    case ZTK_ZEROS:
+        return 0;
+
+    case ZTK_RANDOM:
+        return (byte)ZTRand(genP);
+
+    default:
+        /*
+         * Give the next character of the current word. At the end of
+         * the word, give a space and select the next word.
+         */
+        wordP = ztWords[genP->ZTG_word];
+        if (wordP[genP->ZTG_pos] != '\0') {
+            return (byte)wordP[genP->ZTG_pos++];
+        }
+        genP->ZTG_word = ZTRand(genP) & 15;
+        genP->ZTG_pos = 0;
+        return ' ';
+    }
+}
+
+static void
+ZTGenFill(ZTGen *genP, byte *bufP, word len)
+{
+    while (len-- != 0) {
+        *bufP++ = ZTGenByte(genP);
+    }
+}
+
+/********************************************************************
+ *      Counting allocator
+ *
+ *      zlib calls these routines through ProcCallFixedOrMovable, thus
+ *      they can be in a movable code resource. The blocks come from
+ *      calloc, as in zcalloc of zlib, thus the heap gets the same kind
+ *      of blocks. Each block has one more word in front, which holds
+ *      the size for ZTCountFree.
+ *      ATTENTION: Known limit: with the extra word, a request of 510 or
+ *      511 bytes becomes a large (own) malloc block. The window of
+ *      inflate does not come from zalloc in zlib 1.1 (MemAlloc), thus
+ *      the counters do not show it.
+ *******************************************************************/
+
+static voidpf
+ZTCountAlloc(voidpf opaque, uInt items, uInt size)
+{
+    ZTMemCount *cP = (ZTMemCount *)opaque;
+    dword       bytes;
+    word       *blockP;
+
+    EC_BOUNDS(cP);
+
+    bytes = (dword)items * (dword)size;
+    if (bytes > 0xFFF0UL) {
+        cP->ZTM_fails++;
+        return Z_NULL;
+    }
+    blockP = (word *)_Malloc((word)bytes + sizeof(word), NullHandle, 1);
+    if (blockP == (word *)0) {
+        cP->ZTM_fails++;
+        return Z_NULL;
+    }
+    blockP[0] = (word)bytes;
+
+    cP->ZTM_allocs++;
+    cP->ZTM_cur += bytes;
+    if (cP->ZTM_cur > cP->ZTM_peak) {
+        cP->ZTM_peak = cP->ZTM_cur;
+    }
+    if ((word)bytes > cP->ZTM_maxBlock) {
+        cP->ZTM_maxBlock = (word)bytes;
+    }
+    return (voidpf)(blockP + 1);
+}
+
+static void
+ZTCountFree(voidpf opaque, voidpf address)
+{
+    ZTMemCount *cP = (ZTMemCount *)opaque;
+    word       *blockP;
+
+    EC_BOUNDS(cP);
+    EC_BOUNDS(address);
+
+    blockP = (word *)address - 1;
+    EC_ERROR_IF(cP->ZTM_cur < blockP[0], -1);
+    cP->ZTM_cur -= blockP[0];
+    cP->ZTM_frees++;
+    free(blockP);
+}
+
+/*
+ * Log the counters of one stream. A stream that has more memory after
+ * its end call than before has a leak.
+ */
+static void
+ZTLogCount(const char *labelP, const ZTMemCount *cP)
+{
+    ZTLogF("  %s: %u allocs, %u frees, %u fails, peak %lu, largest %u%s",
+           labelP, cP->ZTM_allocs, cP->ZTM_frees, cP->ZTM_fails,
+           cP->ZTM_peak, cP->ZTM_maxBlock,
+           (cP->ZTM_cur != 0) ? ", LEAK" : "");
+}
+
+/********************************************************************
+ *      Round-trip test
+ *******************************************************************/
+
+/*%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+ *
+ * FUNCTION:    ZTRoundTrip
+ *
+ * DESCRIPTION: Send generated data through deflate and directly into
+ *              inflate. Compare length and CRC-32 of the plain data
+ *              with the inflate output.
+ *
+ * PARAMETERS:  wP      - locked work buffers
+ *              cP      - test case
+ *              whyP    - buffer for the failure reason (>= 64 chars)
+ *              defCntP - counters for the deflate stream, or NULL for
+ *                        the default allocator of zlib
+ *              infCntP - counters for the inflate stream, or NULL
+ *
+ * RETURN:      TRUE if the output is equal to the input.
+ *
+ * STRATEGY:    Each step fills the input buffer (if it is empty),
+ *              calls deflate once into the mid buffer, then calls
+ *              inflate on the mid buffer until inflate has used all
+ *              input and has no more output. Thus no buffer holds the
+ *              full compressed stream.
+ *
+ * KNOWN BUGS/SIDE EFFECTS/CAVEATS/IDEAS:
+ *              A step that makes no progress for many times stops the
+ *              test, to prevent an endless loop.
+ *
+ *%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%*/
+static Boolean
+ZTRoundTrip(ZTWork *wP, const ZTCase *cP, char *whyP, ZTMemCount *defCntP,
+            ZTMemCount *infCntP)
+{
+    z_stream    ds;
+    z_stream    is;
+    ZTGen       gen;
+    dword       left;
+    dword       inCrc;
+    dword       outCrc;
+    dword       outLen;
+    word        chunk;
+    word        n;
+    word        stall;
+    dword       lastIn;
+    int         dret;
+    int         iret;
+    int         flush;
+    Boolean     defOpen = FALSE;
+    Boolean     infOpen = FALSE;
+    Boolean     ok = FALSE;
+
+    EC_BOUNDS(wP);
+    EC_BOUNDS((void *)cP);
+    EC_BOUNDS(whyP);
+    EC_ERROR_IF(cP->ZTC_chunk == 0 || cP->ZTC_chunk > ZT_CHUNK_MAX, -1);
+
+    memset(&ds, 0, sizeof(ds));
+    memset(&is, 0, sizeof(is));
+    if (defCntP != (ZTMemCount *)0) {
+        memset(defCntP, 0, sizeof(ZTMemCount));
+        ds.zalloc = ZTCountAlloc;
+        ds.zfree = ZTCountFree;
+        ds.opaque = (voidpf)defCntP;
+    }
+    if (infCntP != (ZTMemCount *)0) {
+        memset(infCntP, 0, sizeof(ZTMemCount));
+        is.zalloc = ZTCountAlloc;
+        is.zfree = ZTCountFree;
+        is.opaque = (voidpf)infCntP;
+    }
+    ZTGenInit(&gen, cP->ZTC_kind, ZT_SEED);
+    chunk = cP->ZTC_chunk;
+    left = cP->ZTC_len;
+    inCrc = crc32(0L, Z_NULL, 0);
+    outCrc = inCrc;
+    outLen = 0;
+    stall = 0;
+    whyP[0] = '\0';
+
+    /*
+     * Open both streams.
+     */
+    if (cP->ZTC_defBits != 0) {
+        dret = deflateInit2(&ds, cP->ZTC_level, Z_DEFLATED,
+                            cP->ZTC_defBits, cP->ZTC_defMem,
+                            Z_DEFAULT_STRATEGY);
+    } else {
+        dret = deflateInit(&ds, cP->ZTC_level);
+    }
+    if (dret != Z_OK) {
+        sprintf(whyP, "deflateInit returns %d", dret);
+        goto done;
+    }
+    defOpen = TRUE;
+
+    if (cP->ZTC_infBits != 0) {
+        iret = inflateInit2(&is, cP->ZTC_infBits);
+    } else {
+        iret = inflateInit(&is);
+    }
+    if (iret != Z_OK) {
+        sprintf(whyP, "inflateInit returns %d", iret);
+        goto done;
+    }
+    infOpen = TRUE;
+
+    /*
+     * Run the pipe until deflate has written the end of the stream.
+     */
+    do {
+        if (ds.avail_in == 0 && left > 0) {
+            n = (left > chunk) ? chunk : (word)left;
+            ZTGenFill(&gen, wP->ZTW_in, n);
+            inCrc = crc32(inCrc, wP->ZTW_in, n);
+            ds.next_in = wP->ZTW_in;
+            ds.avail_in = n;
+            left -= n;
+        }
+        flush = (left == 0) ? Z_FINISH : Z_NO_FLUSH;
+
+        ds.next_out = wP->ZTW_mid;
+        ds.avail_out = chunk;
+        lastIn = ds.total_in;
+        dret = deflate(&ds, flush);
+        if (dret != Z_OK && dret != Z_STREAM_END && dret != Z_BUF_ERROR) {
+            sprintf(whyP, "deflate returns %d", dret);
+            goto done;
+        }
+
+        /*
+         * Give all new compressed bytes to inflate. A deflate call
+         * that takes no input and gives no output is a stall. Calls
+         * that only take input are normal (deflate collects a block).
+         */
+        is.next_in = wP->ZTW_mid;
+        is.avail_in = chunk - ds.avail_out;
+        if (is.avail_in == 0 && ds.total_in == lastIn) {
+            if (++stall > 100) {
+                sprintf(whyP, "deflate makes no progress");
+                goto done;
+            }
+        } else {
+            stall = 0;
+        }
+
+        do {
+            is.next_out = wP->ZTW_out;
+            is.avail_out = chunk;
+            iret = inflate(&is, Z_NO_FLUSH);
+            if (iret != Z_OK && iret != Z_STREAM_END && iret != Z_BUF_ERROR) {
+                sprintf(whyP, "inflate returns %d at %lu", iret, outLen);
+                goto done;
+            }
+            n = chunk - is.avail_out;
+            outCrc = crc32(outCrc, wP->ZTW_out, n);
+            outLen += n;
+        } while (iret == Z_OK && (is.avail_in > 0 || is.avail_out == 0));
+    } while (dret != Z_STREAM_END);
+
+    /*
+     * Check the result.
+     */
+    if (iret != Z_STREAM_END) {
+        sprintf(whyP, "inflate did not find the end (%d)", iret);
+        goto done;
+    }
+    if (outLen != cP->ZTC_len) {
+        sprintf(whyP, "length %lu, expected %lu", outLen, cP->ZTC_len);
+        goto done;
+    }
+    if (outCrc != inCrc) {
+        sprintf(whyP, "CRC %08lx, expected %08lx", outCrc, inCrc);
+        goto done;
+    }
+    sprintf(whyP, "%lu -> %lu bytes", ds.total_in, ds.total_out);
+    ok = TRUE;
+
+done:
+    if (infOpen) {
+        inflateEnd(&is);
+    }
+    if (defOpen) {
+        deflateEnd(&ds);
+    }
+    return ok;
+}
+
+/********************************************************************
+ *      Reference stream test
+ *******************************************************************/
+
+/*%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+ *
+ * FUNCTION:    ZTRefTest
+ *
+ * DESCRIPTION: Decode one reference stream (made by the host zlib)
+ *              and compare length and CRC-32 with the stored values.
+ *
+ * PARAMETERS:  wP      - locked work buffers
+ *              rP      - reference case
+ *              whyP    - buffer for the failure reason (>= 64 chars)
+ *
+ * RETURN:      TRUE if the output is correct.
+ *
+ * STRATEGY:    Lock the data resource, give the full stream to
+ *              inflate and take the output in ZT_CHUNK_MAX steps.
+ *              The small output buffer makes inflate use its own
+ *              window for long distances.
+ *
+ *%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%*/
+static Boolean
+ZTRefTest(ZTWork *wP, const ZTRefInfo *rP, char *whyP)
+{
+    z_stream    is;
+    MemHandle   resH;
+    byte       *dataP;
+    dword       outCrc;
+    dword       outLen;
+    word        n;
+    int         iret;
+    Boolean     ok = FALSE;
+
+    EC_BOUNDS(wP);
+    EC_BOUNDS((void *)rP);
+    EC_BOUNDS(whyP);
+
+    memset(&is, 0, sizeof(is));
+    outCrc = crc32(0L, Z_NULL, 0);
+    outLen = 0;
+    whyP[0] = '\0';
+
+    resH = OptrToHandle(rP->ZTRI_data);
+    MemLock(resH);
+    dataP = LMemDeref(rP->ZTRI_data);
+
+    if (rP->ZTRI_inflateBits != 0) {
+        iret = inflateInit2(&is, rP->ZTRI_inflateBits);
+    } else {
+        iret = inflateInit(&is);
+    }
+    if (iret != Z_OK) {
+        sprintf(whyP, "inflateInit returns %d", iret);
+        goto unlock;
+    }
+
+    is.next_in = dataP;
+    is.avail_in = LMemGetChunkSizePtr(dataP);
+    do {
+        is.next_out = wP->ZTW_out;
+        is.avail_out = ZT_CHUNK_MAX;
+        iret = inflate(&is, Z_NO_FLUSH);
+        n = ZT_CHUNK_MAX - is.avail_out;
+        outCrc = crc32(outCrc, wP->ZTW_out, n);
+        outLen += n;
+    } while (iret == Z_OK);
+
+    if (iret != Z_STREAM_END) {
+        sprintf(whyP, "inflate returns %d at %lu", iret, outLen);
+    } else if (outLen != rP->ZTRI_plainLen) {
+        sprintf(whyP, "length %lu, expected %lu", outLen, rP->ZTRI_plainLen);
+    } else if (outCrc != rP->ZTRI_plainCrc) {
+        sprintf(whyP, "CRC %08lx, expected %08lx", outCrc, rP->ZTRI_plainCrc);
+    } else {
+        sprintf(whyP, "%lu -> %lu bytes", is.total_in, is.total_out);
+        ok = TRUE;
+    }
+    inflateEnd(&is);
+
+unlock:
+    MemUnlock(resH);
+    return ok;
+}
+
+/*%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+ *
+ * FUNCTION:    ZTGzTest
+ *
+ * DESCRIPTION: Write a gzip file with the gz* routines and read it
+ *              back. Compare length and CRC-32 of the data and the
+ *              text lines.
+ *
+ * PARAMETERS:  wP      - locked work buffers
+ *              whyP    - buffer for the failure reason (>= 64 chars)
+ *
+ * RETURN:      TRUE if the data that was read is equal to the data
+ *              that was written.
+ *
+ * STRATEGY:    The file is in SP_DOCUMENT. It contains ZT_GZ_LEN
+ *              bytes of generated text, then the lines "", "line 42"
+ *              and "end" and the byte 'Z'.
+ *
+ *%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%*/
+static Boolean
+ZTGzTest(ZTWork *wP, char *whyP)
+{
+    gzFile      gz;
+    ZTGen       gen;
+    dword       left;
+    dword       inCrc;
+    dword       outCrc;
+    dword       outLen;
+    word        n;
+    int         ret;
+    char       *lineP;
+    Boolean     ok = FALSE;
+
+    EC_BOUNDS(wP);
+    EC_BOUNDS(whyP);
+
+    whyP[0] = '\0';
+    lineP = (char *)wP->ZTW_mid;
+    FilePushDir();
+    FileSetStandardPath(SP_DOCUMENT);
+
+    /*
+     * Write the file.
+     */
+    /*
+     * ATTENTION: The modes have no 'b'. zlib 1.1 on GEOS gives the mode
+     * characters to fopen of ansic, and that fopen does not accept 'b'
+     * (EC: fatal error, NC: gzopen gives NULL). Known limit of zlib 1.1,
+     * see phase 2 of the zlib work. Upgrade path: use "wb6" and "rb"
+     * when zlib removes 'b' before the fopen call.
+     */
+    gz = gzopen(ZT_GZ_NAME, "w6");
+    if (gz == (gzFile)0) {
+        sprintf(whyP, "gzopen for writing fails");
+        goto done;
+    }
+    ZTGenInit(&gen, ZTK_TEXT, ZT_SEED);
+    inCrc = crc32(0L, Z_NULL, 0);
+    for (left = ZT_GZ_LEN; left > 0; left -= n) {
+        n = (left > ZT_CHUNK_MAX) ? ZT_CHUNK_MAX : (word)left;
+        ZTGenFill(&gen, wP->ZTW_in, n);
+        inCrc = crc32(inCrc, wP->ZTW_in, n);
+        if (gzwrite(gz, wP->ZTW_in, n) != (int)n) {
+            sprintf(whyP, "gzwrite fails");
+            gzclose(gz);
+            goto done;
+        }
+    }
+    /*
+     * ATTENTION: No gzprintf. zlib 1.1 has a 4096 byte buffer on the
+     * stack in gzprintf, and a GEOS thread has 2000 bytes of stack by
+     * default. The call destroys memory below the stack. Known limit of
+     * zlib 1.1, see phase 2 of the zlib work. Upgrade path: use
+     * gzprintf(gz, "\nline %d\n", 42) again when zlib has a small buffer.
+     */
+    if (gzputs(gz, "\nline 42\n") != 9 || gzputs(gz, "end\n") != 4 ||
+        gzputc(gz, 'Z') != 'Z') {
+        sprintf(whyP, "gzputs or gzputc fails");
+        gzclose(gz);
+        goto done;
+    }
+    ret = gzclose(gz);
+    if (ret != Z_OK) {
+        sprintf(whyP, "gzclose after writing returns %d", ret);
+        goto done;
+    }
+
+    /*
+     * Read the file again.
+     */
+    gz = gzopen(ZT_GZ_NAME, "r");
+    if (gz == (gzFile)0) {
+        sprintf(whyP, "gzopen for reading fails");
+        goto done;
+    }
+    outCrc = crc32(0L, Z_NULL, 0);
+    for (outLen = 0; outLen < ZT_GZ_LEN; outLen += (word)ret) {
+        n = (ZT_GZ_LEN - outLen > ZT_CHUNK_MAX) ?
+            ZT_CHUNK_MAX : (word)(ZT_GZ_LEN - outLen);
+        ret = gzread(gz, wP->ZTW_out, n);
+        if (ret <= 0) {
+            break;
+        }
+        outCrc = crc32(outCrc, wP->ZTW_out, (word)ret);
+    }
+    if (outLen != ZT_GZ_LEN || outCrc != inCrc) {
+        sprintf(whyP, "data: %lu bytes, CRC %08lx", outLen, outCrc);
+    } else if (gzgets(gz, lineP, 32) == Z_NULL || strcmp(lineP, "\n") != 0 ||
+               gzgets(gz, lineP, 32) == Z_NULL ||
+               strcmp(lineP, "line 42\n") != 0 ||
+               gzgets(gz, lineP, 32) == Z_NULL || strcmp(lineP, "end\n") != 0) {
+        sprintf(whyP, "gzgets gives a wrong line");
+    } else if (gzgetc(gz) != 'Z' || gzgetc(gz) != -1 || !gzeof(gz)) {
+        sprintf(whyP, "gzgetc or gzeof fails at the end");
+    } else {
+        sprintf(whyP, "%lu bytes + text, file DOCUMENT\\%s", outLen,
+                ZT_GZ_NAME);
+        ok = TRUE;
+    }
+    ret = gzclose(gz);
+    if (ok && ret != Z_OK) {
+        sprintf(whyP, "gzclose after reading returns %d", ret);
+        ok = FALSE;
+    }
+
+done:
+    FilePopDir();
+    return ok;
+}
+
+/********************************************************************
+ *      Helpers for a test run
+ *******************************************************************/
+
+/*
+ * Log the result of one check and count it.
+ */
+static void
+ZTReport(ZTStats *statsP, const char *nameP, Boolean ok, Boolean oldFails,
+         const char *whyP)
+{
+    const char *tagP;
+
+    if (ok) {
+        tagP = "PASS ";
+        statsP->ZTS_pass++;
+    } else if (oldFails) {
+        tagP = "XFAIL";
+        statsP->ZTS_xfail++;
+    } else {
+        tagP = "FAIL ";
+        statsP->ZTS_fail++;
+    }
+    ZTLogF("%s %s: %s", tagP, nameP, whyP);
+}
+
+/*
+ * Lock a new work block. Return NULL if there is no memory.
+ */
+static ZTWork *
+ZTWorkAlloc(MemHandle *workHP)
+{
+    *workHP = MemAlloc(sizeof(ZTWork), HF_SWAPABLE, HAF_ZERO_INIT);
+    if (*workHP == NullHandle) {
+        ZTLogF("ERROR: no memory for the work buffers");
+        return (ZTWork *)0;
+    }
+    return (ZTWork *)MemLock(*workHP);
+}
+
+/*
+ * Write the name of a round-trip case to nameP (>= 48 chars).
+ */
+static void
+ZTCaseName(char *nameP, const ZTCase *cP)
+{
+    sprintf(nameP, "%s %lu L%d d%d/%d i%d c%u",
+            ztKindNames + cP->ZTC_kind * 5, cP->ZTC_len, cP->ZTC_level,
+            cP->ZTC_defBits, cP->ZTC_defMem, cP->ZTC_infBits,
+            cP->ZTC_chunk);
+}
+
+/********************************************************************
+ *      Benchmark
+ *
+ *      ATTENTION: All code is in one code resource (about 10 KB), and
+ *      glue warns that it is large. Do not move code into a second
+ *      resource with "#pragma code_seg": with -zc, Watcom puts all
+ *      const data and strings of the file into zlibtest_TEXT, and a
+ *      pointer to them from code in another resource is not valid.
+ *      Upgrade path: move the benchmark into its own source file.
+ *******************************************************************/
+
+/*
+ * Log one benchmark result: rounds x bytes per round, ticks, KB/s.
+ * Each round is a separate stream (with init and end) on the same data.
+ */
+static void
+ZTBenchLog(const char *nameP, dword bytes, word rounds, dword ticks)
+{
+    char    rate[16];
+    dword   total;
+
+    total = bytes * rounds;
+    if (ticks == 0) {
+        ticks = 1;
+    }
+    /* KB/s with one decimal place: total * 60 * 10 / (ticks * 1024). */
+    ZTFormatTenths(rate, (total * (ZT_TICKS_PER_SEC * 10UL)) / (ticks * 1024UL));
+    ZTLogF("%s: %u x %lu bytes in %lu ticks = %s KB/s", nameP, rounds,
+           bytes, ticks, rate);
+}
+
+/*%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+ *
+ * FUNCTION:    ZTBenchDeflate
+ *
+ * DESCRIPTION: Compress the plain data ZT_DEF_ROUNDS times with
+ *              deflateInit at the given level. Each round opens and
+ *              closes the stream, thus the time includes the setup.
+ *
+ * PARAMETERS:  plainH  - unlocked block with the plain data,
+ *                        ZT_BENCH_PLAIN bytes
+ *              compH   - unlocked output block, ZT_BENCH_COMP_MAX bytes
+ *              level   - deflate level
+ *              compLenP - returns the compressed length
+ *
+ * RETURN:      TRUE if all rounds are good.
+ *
+ * STRATEGY:    zlib 1.1 allocates about 120 KB of fixed memory in
+ *              deflateInit. Locked movable blocks can block the space
+ *              for these fixed blocks. Thus lock the data blocks only
+ *              after deflateInit and unlock them before deflateEnd.
+ *
+ *%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%*/
+static Boolean
+ZTBenchDeflate(MemHandle plainH, MemHandle compH, int level, word *compLenP)
+{
+    z_stream    ds;
+    dword       t0;
+    word        r;
+    int         ret;
+    char        name[32];
+
+    EC(ECCheckMemHandle(plainH));
+    EC(ECCheckMemHandle(compH));
+
+    t0 = TimerGetCount();
+    for (r = 0; r < ZT_DEF_ROUNDS; r++) {
+        memset(&ds, 0, sizeof(ds));
+        ret = deflateInit(&ds, level);
+        if (ret != Z_OK) {
+            ZTLogF("ERROR: deflateInit L%d returns %d (round %u)",
+                   level, ret, r);
+            return FALSE;
+        }
+        ds.next_in = (byte *)MemLock(plainH);
+        ds.avail_in = ZT_BENCH_PLAIN;
+        ds.next_out = (byte *)MemLock(compH);
+        ds.avail_out = ZT_BENCH_COMP_MAX;
+        ret = deflate(&ds, Z_FINISH);
+        *compLenP = (word)ds.total_out;
+        MemUnlock(compH);
+        MemUnlock(plainH);
+        deflateEnd(&ds);
+        if (ret != Z_STREAM_END) {
+            ZTLogF("ERROR: deflate returns %d (output buffer too small?)", ret);
+            return FALSE;
+        }
+    }
+    sprintf(name, "deflate L%d (%u -> %u)", level, ZT_BENCH_PLAIN, *compLenP);
+    ZTBenchLog(name, ZT_BENCH_PLAIN, ZT_DEF_ROUNDS, TimerGetCount() - t0);
+    return TRUE;
+}
+
+/*%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+ *
+ * FUNCTION:    ZTBenchInflate
+ *
+ * DESCRIPTION: Decompress the compressed data ZT_INF_ROUNDS times.
+ *              infBits 0 uses inflateInit, else inflateInit2 with
+ *              infBits. The output goes in ZT_CHUNK_MAX steps into
+ *              outP, as PngLib and MiniZip do it.
+ *
+ * PARAMETERS:  compP   - compressed data
+ *              compLen - length of the compressed data
+ *              outP    - output buffer, ZT_CHUNK_MAX bytes
+ *              infBits - see above
+ *              crc     - expected CRC-32 of the output
+ *
+ * RETURN:      TRUE if all rounds are good.
+ *
+ * STRATEGY:    The CRC is checked only in the first round, so that
+ *              the time shows only the cost of inflate.
+ *
+ *%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%*/
+static Boolean
+ZTBenchInflate(byte *compP, word compLen, byte *outP, int infBits,
+               dword crc)
+{
+    z_stream    is;
+    dword       t0;
+    dword       outCrc;
+    word        r;
+    int         ret;
+    char        name[40];
+
+    EC_BOUNDS(compP);
+    EC_BOUNDS(outP);
+
+    t0 = TimerGetCount();
+    for (r = 0; r < ZT_INF_ROUNDS; r++) {
+        memset(&is, 0, sizeof(is));
+        if (infBits != 0) {
+            ret = inflateInit2(&is, infBits);
+        } else {
+            ret = inflateInit(&is);
+        }
+        if (ret != Z_OK) {
+            ZTLogF("ERROR: inflateInit returns %d", ret);
+            return FALSE;
+        }
+        is.next_in = compP;
+        is.avail_in = compLen;
+        outCrc = crc32(0L, Z_NULL, 0);
+        do {
+            is.next_out = outP;
+            is.avail_out = ZT_CHUNK_MAX;
+            ret = inflate(&is, Z_NO_FLUSH);
+            if (r == 0) {
+                outCrc = crc32(outCrc, outP, ZT_CHUNK_MAX - is.avail_out);
+            }
+        } while (ret == Z_OK);
+        inflateEnd(&is);
+        if (ret != Z_STREAM_END) {
+            ZTLogF("ERROR: inflate returns %d", ret);
+            return FALSE;
+        }
+        if (r == 0 && outCrc != crc) {
+            ZTLogF("ERROR: inflate output has a bad CRC");
+            return FALSE;
+        }
+    }
+    if (infBits != 0) {
+        sprintf(name, "inflate (inflateInit2 %d)", infBits);
+    } else {
+        sprintf(name, "inflate (inflateInit)");
+    }
+    ZTBenchLog(name, ZT_BENCH_PLAIN, ZT_INF_ROUNDS, TimerGetCount() - t0);
+    return TRUE;
+}
+
+/*
+ * Measure crc32 on the plain data.
+ */
+static void
+ZTBenchCrc(byte *plainP)
+{
+    dword   t0;
+    dword   crc;
+    word    r;
+
+    t0 = TimerGetCount();
+    crc = crc32(0L, Z_NULL, 0);
+    for (r = 0; r < ZT_CRC_ROUNDS; r++) {
+        crc = crc32(crc, plainP, ZT_BENCH_PLAIN);
+    }
+    ZTBenchLog("crc32", ZT_BENCH_PLAIN, ZT_CRC_ROUNDS, TimerGetCount() - t0);
+}
+
+/*
+ * Measure adler32 on the plain data.
+ */
+static void
+ZTBenchAdler(byte *plainP)
+{
+    dword   t0;
+    dword   adler;
+    word    r;
+
+    t0 = TimerGetCount();
+    adler = adler32(0L, Z_NULL, 0);
+    for (r = 0; r < ZT_CRC_ROUNDS; r++) {
+        adler = adler32(adler, plainP, ZT_BENCH_PLAIN);
+    }
+    ZTBenchLog("adler32", ZT_BENCH_PLAIN, ZT_CRC_ROUNDS, TimerGetCount() - t0);
+}
+
+/*
+ * Give the size of the largest free heap block in bytes. The kernel
+ * gives the size in paragraphs (16 bytes) in the low word only.
+ * PM-TODO: Check the unit of SGIT_LARGEST_FREE_BLOCK in 16-bit PM.
+ */
+static dword
+ZTLargestFree(void)
+{
+    return (dword)(word)SysGetInfo(SGIT_LARGEST_FREE_BLOCK) * 16UL;
+}
+
+/*
+ * Log the largest free heap block (in KB) with a label.
+ */
+static void
+ZTLogFree(const char *labelP, dword base)
+{
+    dword   now;
+
+    now = ZTLargestFree();
+    if (base == 0) {
+        ZTLogF("  %s: largest free block %lu KB", labelP, now / 1024UL);
+    } else {
+        ZTLogF("  %s: largest free block %lu KB (%ld KB)", labelP,
+               now / 1024UL, ((sdword)now - (sdword)base) / 1024L);
+    }
+}
+
+/*%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+ *
+ * FUNCTION:    ZTMemCheck
+ *
+ * DESCRIPTION: Show the largest free heap block before, while and
+ *              after a deflate and an inflate stream is open. This is
+ *              only a rough value. Use the Swat commands heapspace
+ *              and hwalk for exact values.
+ *
+ * PARAMETERS:  plainH  - unlocked block with the plain data
+ *              compH   - unlocked block with the compressed data and,
+ *                        at ZT_BENCH_COMP_MAX, the output buffer
+ *              compLen - length of the compressed data
+ *
+ * STRATEGY:    Lock the data blocks only after the init call, for
+ *              the same reason as in ZTBenchDeflate.
+ *
+ *%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%*/
+static void
+ZTMemCheck(MemHandle plainH, MemHandle compH, word compLen)
+{
+    z_stream    zs;
+    dword       base;
+    byte       *compP;
+    int         ret;
+
+    EC(ECCheckMemHandle(plainH));
+    EC(ECCheckMemHandle(compH));
+
+    ZTLogF("Memory (deflateInit L6, then inflateInit2 15):");
+    base = ZTLargestFree();
+    ZTLogFree("before", 0);
+
+    /*
+     * Deflate: zlib allocates the large buffers in deflateInit.
+     * One call with input makes sure that all is set up.
+     */
+    memset(&zs, 0, sizeof(zs));
+    ret = deflateInit(&zs, 6);
+    if (ret == Z_OK) {
+        compP = (byte *)MemLock(compH);
+        zs.next_in = (byte *)MemLock(plainH);
+        zs.avail_in = ZT_CHUNK_MAX;
+        zs.next_out = compP + ZT_BENCH_COMP_MAX;
+        zs.avail_out = ZT_CHUNK_MAX;
+        deflate(&zs, Z_NO_FLUSH);
+        MemUnlock(plainH);
+        MemUnlock(compH);
+        ZTLogFree("deflate open", base);
+        deflateEnd(&zs);
+        ZTLogFree("deflate closed", base);
+    } else {
+        ZTLogF("ERROR: deflateInit returns %d", ret);
+    }
+
+    /*
+     * Inflate: zlib 1.3 allocates the window in the first inflate
+     * call, thus measure after one call.
+     */
+    memset(&zs, 0, sizeof(zs));
+    ret = inflateInit2(&zs, 15);
+    if (ret == Z_OK) {
+        compP = (byte *)MemLock(compH);
+        zs.next_in = compP;
+        zs.avail_in = compLen;
+        zs.next_out = compP + ZT_BENCH_COMP_MAX;
+        zs.avail_out = ZT_CHUNK_MAX;
+        inflate(&zs, Z_NO_FLUSH);
+        MemUnlock(compH);
+        ZTLogFree("inflate open", base);
+        inflateEnd(&zs);
+        ZTLogFree("inflate closed", base);
+    } else {
+        ZTLogF("ERROR: inflateInit2 returns %d", ret);
+    }
+}
+
+/********************************************************************
+ *      Methods
+ *******************************************************************/
+
+/*%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+ *
+ * MESSAGE:     MSG_ZT_RUN_TESTS for ZTProcessClass
+ *
+ * DESCRIPTION: Run all round-trip and reference tests and log the
+ *              results.
+ *
+ * STRATEGY:    Mark the application busy, lock one work block for
+ *              all tests, free it at the end.
+ *
+ *%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%*/
+@method ZTProcessClass, MSG_ZT_RUN_TESTS
+{
+    MemHandle   workH;
+    ZTWork     *wP;
+    ZTStats     stats;
+    ZTRefInfo   ref;
+    word        i;
+    Boolean     ok;
+    char        name[48];
+    char        why[64];
+
+    @call ZTApp::MSG_GEN_APPLICATION_MARK_BUSY();
+
+    ZTLogF("=== Tests, zlib %s ===", zlibVersion());
+    memset(&stats, 0, sizeof(stats));
+
+    wP = ZTWorkAlloc(&workH);
+    if (wP == (ZTWork *)0) {
+        goto done;
+    }
+
+    /*
+     * Round-trip tests. An empty line separates each group of results.
+     */
+    ZTLogF("");
+    for (i = 0; i < ZT_NUM_CASES; i++) {
+        ZTCaseName(name, &ztCases[i]);
+        ok = ZTRoundTrip(wP, &ztCases[i], why, (ZTMemCount *)0,
+                         (ZTMemCount *)0);
+        ZTReport(&stats, name, ok, ztCases[i].ZTC_oldFails, why);
+    }
+
+    /*
+     * Reference streams from the host zlib.
+     */
+    ZTLogF("");
+    for (i = 0; ZTRefGet(i, &ref); i++) {
+        ok = ZTRefTest(wP, &ref, why);
+        ZTReport(&stats, ref.ZTRI_name, ok, ref.ZTRI_oldFails, why);
+    }
+
+    MemFree(workH);
+    ZTLogF("");
+    ZTLogF("Result: %u pass, %u fail, %u xfail (expected with zlib 1.1)",
+           stats.ZTS_pass, stats.ZTS_fail, stats.ZTS_xfail);
+    ZTLogF("");
+
+done:
+    @call ZTApp::MSG_GEN_APPLICATION_MARK_NOT_BUSY();
+}
+
+/*%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+ *
+ * MESSAGE:     MSG_ZT_RUN_BENCH for ZTProcessClass
+ *
+ * DESCRIPTION: Measure deflate, both inflate entry points
+ *              (inflateInit and inflateInit2) and crc32, then show
+ *              the memory use of open streams.
+ *
+ * STRATEGY:    Generate ZT_BENCH_PLAIN bytes of text data once. The
+ *              plain data and the compressed data are in two movable
+ *              blocks (about 28 KB). No other block is locked, and the
+ *              two blocks are unlocked while deflate allocates its
+ *              fixed memory (see ZTBenchDeflate). The
+ *              inflate input comes from the level 6 deflate run, made
+ *              with deflateInit, thus both inflate entry points can
+ *              decode it with every zlib version.
+ *
+ *%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%*/
+@method ZTProcessClass, MSG_ZT_RUN_BENCH
+{
+    MemHandle   plainH;
+    MemHandle   compH;
+    byte       *plainP;
+    byte       *compP;
+    ZTGen       gen;
+    dword       crc;
+    word        compLen;
+
+    @call ZTApp::MSG_GEN_APPLICATION_MARK_BUSY();
+    ZTLogF("=== Benchmark, zlib %s ===", zlibVersion());
+
+    plainH = MemAlloc(ZT_BENCH_PLAIN, HF_SWAPABLE, HAF_ZERO_INIT);
+    compH = MemAlloc(ZT_BENCH_COMP_MAX + ZT_CHUNK_MAX, HF_SWAPABLE,
+                     HAF_ZERO_INIT);
+    if (plainH == NullHandle || compH == NullHandle) {
+        ZTLogF("ERROR: no memory for the benchmark data");
+        goto freeAll;
+    }
+    plainP = (byte *)MemLock(plainH);
+    compP = (byte *)MemLock(compH);
+
+    /*
+     * Make the plain data.
+     */
+    ZTGenInit(&gen, ZTK_TEXT, ZT_SEED);
+    ZTGenFill(&gen, plainP, ZT_BENCH_PLAIN);
+    crc = crc32(crc32(0L, Z_NULL, 0), plainP, ZT_BENCH_PLAIN);
+    MemUnlock(compH);
+    MemUnlock(plainH);
+
+    /*
+     * Level 1 and 9 first, then level 6. The level 6 output stays in
+     * compP and is the input for the inflate runs. An empty line
+     * separates each group of results.
+     */
+    ZTLogF("");
+    if (ZTBenchDeflate(plainH, compH, 1, &compLen) &&
+        ZTBenchDeflate(plainH, compH, 9, &compLen) &&
+        ZTBenchDeflate(plainH, compH, 6, &compLen)) {
+        /*
+         * Inflate allocates only small blocks and a movable window,
+         * thus the data blocks can stay locked here.
+         */
+        plainP = (byte *)MemLock(plainH);
+        compP = (byte *)MemLock(compH);
+        ZTLogF("");
+        ZTBenchInflate(compP, compLen, compP + ZT_BENCH_COMP_MAX, 0, crc);
+        ZTBenchInflate(compP, compLen, compP + ZT_BENCH_COMP_MAX, 15, crc);
+        ZTLogF("");
+        ZTBenchCrc(plainP);
+        ZTBenchAdler(plainP);
+        MemUnlock(compH);
+        MemUnlock(plainH);
+        ZTLogF("");
+        ZTMemCheck(plainH, compH, compLen);
+    }
+
+    ZTLogF("");
+
+freeAll:
+    if (compH != NullHandle) {
+        MemFree(compH);
+    }
+    if (plainH != NullHandle) {
+        MemFree(plainH);
+    }
+    @call ZTApp::MSG_GEN_APPLICATION_MARK_NOT_BUSY();
+}
+
+/*%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+ *
+ * MESSAGE:     MSG_ZT_RUN_MEMORY for ZTProcessClass
+ *
+ * DESCRIPTION: Run each memory case as a round trip with the counting
+ *              allocator and log the counters of both streams.
+ *
+ * STRATEGY:    The work block is the only locked block of the app.
+ *              Deflate allocates its large blocks in deflateInit, as
+ *              in the round-trip tests.
+ *
+ *%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%*/
+@method ZTProcessClass, MSG_ZT_RUN_MEMORY
+{
+    MemHandle   workH;
+    ZTWork     *wP;
+    ZTMemCount  defCnt;
+    ZTMemCount  infCnt;
+    word        i;
+    Boolean     ok;
+    char        name[48];
+    char        why[64];
+
+    @call ZTApp::MSG_GEN_APPLICATION_MARK_BUSY();
+    ZTLogF("=== Memory, zlib %s ===", zlibVersion());
+    ZTLogF("(zalloc only; the inflate window of zlib 1.1 is a MemAlloc block)");
+
+    wP = ZTWorkAlloc(&workH);
+    if (wP == (ZTWork *)0) {
+        goto done;
+    }
+
+    for (i = 0; i < ZT_NUM_MEM_CASES; i++) {
+        ZTCaseName(name, &ztMemCases[i]);
+        ok = ZTRoundTrip(wP, &ztMemCases[i], why, &defCnt, &infCnt);
+        ZTLogF("");
+        ZTLogF("%s %s: %s", ok ? "PASS" : "FAIL", name, why);
+        ZTLogCount("deflate", &defCnt);
+        ZTLogCount("inflate", &infCnt);
+    }
+
+    MemFree(workH);
+    ZTLogF("");
+
+done:
+    @call ZTApp::MSG_GEN_APPLICATION_MARK_NOT_BUSY();
+}
+
+/*%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+ *
+ * MESSAGE:     MSG_ZT_RUN_GZ for ZTProcessClass
+ *
+ * DESCRIPTION: Run the gz* file test alone.
+ *
+ * KNOWN BUGS/SIDE EFFECTS/CAVEATS/IDEAS:
+ *              ATTENTION: With zlib 1.1 the EC build stops in gzclose
+ *              (fclose: illegal file handle, 12/2026). The test is not
+ *              part of "Run Tests", thus the other results do not
+ *              depend on it. Known limit: see phase 2 of the zlib work.
+ *
+ *%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%*/
+@method ZTProcessClass, MSG_ZT_RUN_GZ
+{
+    MemHandle   workH;
+    ZTWork     *wP;
+    ZTStats     stats;
+    Boolean     ok;
+    char        why[64];
+
+    @call ZTApp::MSG_GEN_APPLICATION_MARK_BUSY();
+    ZTLogF("=== gz, zlib %s ===", zlibVersion());
+    memset(&stats, 0, sizeof(stats));
+
+    wP = ZTWorkAlloc(&workH);
+    if (wP != (ZTWork *)0) {
+        ok = ZTGzTest(wP, why);
+        ZTReport(&stats, "gz file", ok, FALSE, why);
+        MemFree(workH);
+    }
+    ZTLogF("");
+    @call ZTApp::MSG_GEN_APPLICATION_MARK_NOT_BUSY();
+}
+
+/*
+ * Log the return codes of the zlib error cases (see zterr.c).
+ */
+@method ZTProcessClass, MSG_ZT_RUN_ERRORS
+{
+    @call ZTApp::MSG_GEN_APPLICATION_MARK_BUSY();
+    ZTLogF("=== Errors, zlib %s ===", zlibVersion());
+    ZTErrRun();
+    ZTLogF("");
+    @call ZTApp::MSG_GEN_APPLICATION_MARK_NOT_BUSY();
+}
+
+/*
+ * Delete the log text.
+ */
+@method ZTProcessClass, MSG_ZT_CLEAR_LOG
+{
+    @call ZTLog::MSG_VIS_TEXT_DELETE_ALL();
+    FilePushDir();
+    FileSetStandardPath(SP_DOCUMENT);
+    FileDelete(ZT_LOG_NAME);
+    FilePopDir();
+}
