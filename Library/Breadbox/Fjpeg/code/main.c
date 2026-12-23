@@ -312,9 +312,10 @@ void lmfree (LargeMem * mem)
  * entry function, nothing to do here.
  */
 
-#pragma argsused
 Boolean _pascal FJPEGENTRY(LibraryCallType ty, GeodeHandle client)
 {
+    (void) ty;
+    (void) client;
     return FALSE;
 }
 
@@ -336,21 +337,6 @@ void start_input_pass (j_decompress_ptr cinfo)
   start_input_pass_jdcoefct (cinfo);
 //  cinfo->inputctl->consume_input = cinfo->coef->consume_data;
 }
-
-
-
-
-/*
- * Finish up after inputting a compressed-data scan.
- * This is called by the coefficient controller after it's read all
- * the expected data of the scan.
- */
-
-void finish_input_pass (j_decompress_ptr cinfo)
-{
-//  MASSIGN(cinfo->inputctl->consume_input, consume_markers);
-}
-
 
 
 
@@ -570,15 +556,6 @@ void init_source (j_decompress_ptr cinfo)
 }
 
 /*
- * Dummy consume-input routine for single-pass operation.
- */
-
-int dummy_consume_data (j_decompress_ptr cinfo)
-{
-  return JPEG_SUSPENDED;	/* Always indicate nothing was done */
-}
-
-/*
  * Consume data in advance of what the decompressor requires.
  * This can be called at any time once the decompressor object has
  * been created and a data source has been set up.
@@ -625,15 +602,14 @@ int jpeg_consume_input (j_decompress_ptr cinfo)
   case DSTATE_STOPPING:
     /*  need switch for interlaced !
         for baseline, the variable used for the next call is originally
-        set to dummy_consume_data after start_input_pass and reset to
-        consume_markers after finish_input_pass.
+        set to a dummy routine after the start of the input pass and reset
+        to consume_markers at its end.
         I wonder if it will do anything at all, as jpeg_consume_input is
         only called from jpeg_read_header and nowhere in baseline JPG
         decompression. Perhaps from interlaced. If so, this needs a change
         !!!
      */
-    retcode = dummy_consume_data(cinfo);
-
+    retcode = JPEG_SUSPENDED;	/* Always indicate nothing was done */
     break;
   default:
     set_error(cinfo,JERR_BAD_STATE);
@@ -810,12 +786,6 @@ Boolean _pascal fjpeg_start_decompress (j_decompress_ptr cinfo)
 
 
 
-
-
-Boolean _pascal fjpeg_finish_decompress (j_decompress_ptr cinfo)
-{
-  return 0;
-}
 
 
 // free all allocated buffers

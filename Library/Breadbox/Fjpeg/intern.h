@@ -379,7 +379,6 @@ long jdiv_round_up (long a, long b);
 long jround_up (long a, long b);
 void set_error (j_decompress_ptr cinfo, FatalErrors error_code);
 void start_input_pass (j_decompress_ptr cinfo);
-void finish_input_pass (j_decompress_ptr cinfo);
 void per_scan_setup(j_decompress_ptr cinfo);
 void latch_quant_tables(j_decompress_ptr cinfo);
 void start_pass_huff_decoder(j_decompress_ptr cinfo);

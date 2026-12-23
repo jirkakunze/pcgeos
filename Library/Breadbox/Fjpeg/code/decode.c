@@ -214,7 +214,7 @@ Boolean fill_input_buffer_a (j_decompress_ptr cinfo)
                            cinfo->src.infile);
   }
 
-  if (nbytes <= 0) {
+  if (nbytes == 0) {
     if (cinfo->src.start_of_file)     /* Treat empty input file as fatal error */
       {
         set_error (cinfo,JERR_INPUT_EMPTY);
@@ -1052,7 +1052,6 @@ int decompress_onepass_a (j_decompress_ptr cinfo, JSAMPIMAGE output_buf)
     return JPEG_ROW_COMPLETED;
   }
   /* Completed the scan */
-  finish_input_pass(cinfo);
   return JPEG_SCAN_COMPLETED;
 }
 
@@ -1221,7 +1220,7 @@ void int_upsample_a ( j_decompress_ptr cinfo, jpeg_component_info * compptr,
  * It's still a box filter.
  */
 
-void h2v1_upsample_a ( j_decompress_ptr cinfo, jpeg_component_info * compptr,
+void h2v1_upsample_a ( j_decompress_ptr cinfo,
 	               JSAMPARRAY input_data, JSAMPARRAY * output_data_ptr)
 {
   JSAMPARRAY output_data = *output_data_ptr;
@@ -1248,7 +1247,7 @@ void h2v1_upsample_a ( j_decompress_ptr cinfo, jpeg_component_info * compptr,
  * It's still a box filter.
  */
 
-void h2v2_upsample_a ( j_decompress_ptr cinfo, jpeg_component_info * compptr,
+void h2v2_upsample_a ( j_decompress_ptr cinfo,
 	               JSAMPARRAY input_data, JSAMPARRAY * output_data_ptr)
 {
   JSAMPARRAY output_data = *output_data_ptr;
@@ -1287,7 +1286,6 @@ void h2v2_upsample_a ( j_decompress_ptr cinfo, jpeg_component_info * compptr,
 void sep_upsample_a ( j_decompress_ptr cinfo,
                       JSAMPIMAGE input_buf,
                       JDIMENSION *in_row_group_ctr,
-	              JDIMENSION in_row_groups_avail,
 	              JSAMPARRAY output_buf,
                       JDIMENSION *out_row_ctr,
 	              JDIMENSION out_rows_avail)
@@ -1312,12 +1310,12 @@ void sep_upsample_a ( j_decompress_ptr cinfo,
                                 cinfo->upsample.color_buf+ci );;
           break;
         case NU_21_US:
-          h2v1_upsample_a ( cinfo, compptr,
+          h2v1_upsample_a ( cinfo,
                             input_buf[ci] + (*in_row_group_ctr * cinfo->upsample.rowgroup_height[ci]),
                             cinfo->upsample.color_buf+ci );;
           break;
         case NU_22_US:
-          h2v2_upsample_a ( cinfo, compptr,
+          h2v2_upsample_a ( cinfo,
                             input_buf[ci] + (*in_row_group_ctr * cinfo->upsample.rowgroup_height[ci]),
                             cinfo->upsample.color_buf+ci );;
           break;
@@ -1403,7 +1401,6 @@ void process_data_simple_main_a (j_decompress_ptr cinfo,
   /* Feed the postprocessor */
   sep_upsample_a ( cinfo, cinfo->main.buffer,
                    &cinfo->main.rowgroup_ctr,
-                   rowgroups_avail,
 	           output_buf,
                    out_row_ctr,
                    out_rows_avail);

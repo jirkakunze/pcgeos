@@ -85,7 +85,7 @@ Boolean fill_input_buffer_i (j_decompress_ptr cinfo)
                            cinfo->src.infile);
   }
 
-  if (nbytes <= 0) {
+  if (nbytes == 0) {
     if (cinfo->src.start_of_file)     /* Treat empty input file as fatal error */
       {
         set_error (cinfo,JERR_INPUT_EMPTY);
@@ -414,7 +414,7 @@ void jinit_d_coef_controller (j_decompress_ptr cinfo, Boolean need_full_buffer)
     }
     MASSIGN(coef->pub.consume_data, consume_data);
     MASSIGN(coef->pub.decompress_data, decompress_data);
-    coef->pub.coef_arrays = coef->whole_image; /* link to virtual arrays */
+    coef->pub.coef_arrays = coef->whole_image;
 */
 #else
     set_error(cinfo,JERR_NO_PROGRESSIVE);
@@ -722,7 +722,7 @@ Boolean get_sof (j_decompress_ptr cinfo, Boolean is_prog, Boolean is_arith)
   /* We don't support files in which the image height is initially specified */
   /* as 0 and is later redefined by DNL.  As long as we have to check that,  */
   /* might as well have a general sanity check. */
-  if (cinfo->image_height <= 0 || cinfo->image_width <= 0
+  if (cinfo->image_height == 0 || cinfo->image_width == 0
       || cinfo->num_components <= 0) {
     set_error(cinfo,JERR_EMPTY_IMAGE);
     return FALSE;
