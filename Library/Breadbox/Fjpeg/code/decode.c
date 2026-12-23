@@ -151,16 +151,6 @@ void jcopy_block_row_a (JBLOCKROW input_row, JBLOCKROW output_row,
 }
 
 
-/* for some reason, GLUE creates a dummy entry into the reloc table, if there
- * are only 7 relocations (as there are in this resource)
- * this dummy function creates an eight reloc entry, and suddenly all is
- * well.
- */
-
-void dummy (j_decompress_ptr cinfo)
-{ start_input_pass(cinfo); }
-
-
 /*
  * Fill the input buffer --- called whenever buffer is emptied.
  *
