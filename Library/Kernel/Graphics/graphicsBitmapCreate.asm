@@ -879,8 +879,12 @@ elemLoop:
 		segmov	es, ds, di
 		mov	di, si				; es:di -> element
 		add	di, ax
-		mov	ax, ss:clearValue
-		rep	stosb
+		mov	ax, ss:clearValue		; al = ah = fill byte
+		shr	cx, 1				; cx = words, carry = odd byte
+		rep	stosw				; fill words, carry is kept
+		jnc	scanDone
+		stosb					; fill the odd byte
+scanDone:
 		call	HugeArrayDirty			; mark block as dirty
 		call	HugeArrayNext			; ds:si -> next element
 		pop	cx, dx, ax
