@@ -974,7 +974,7 @@ skip_ACs:
  * Return value is JPEG_ROW_COMPLETED, JPEG_SCAN_COMPLETED, or JPEG_SUSPENDED.
  *
  * NB: output_buf contains a plane for each component in image.
- * For single pass, this is the same as the components in the scan.
+ * The scan can list the components in a different order.
  */
 
 int decompress_onepass_a (j_decompress_ptr cinfo, JSAMPIMAGE output_buf)
@@ -1013,7 +1013,8 @@ int decompress_onepass_a (j_decompress_ptr cinfo, JSAMPIMAGE output_buf)
 	}
 	useful_width = (MCU_col_num < last_MCU_col) ? compptr->MCU_width
 						    : compptr->last_col_width;
-	output_ptr = output_buf[ci] + yoffset * compptr->DCT_scaled_size;
+	/* A bad scan header can have a different component order than the frame. */
+	output_ptr = output_buf[compptr->component_index] + yoffset * compptr->DCT_scaled_size;
 	start_col = MCU_col_num * compptr->MCU_sample_width;
 	for (yindex = 0; yindex < compptr->MCU_height; yindex++) {
 	  if (cinfo->input_iMCU_row < last_iMCU_row ||

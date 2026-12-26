@@ -187,6 +187,8 @@ void prepare_range_limit_table (j_decompress_ptr cinfo)
   int i;
 
   table = (JSAMPLE *) smalloc(cinfo,(5 * (MAXJSAMPLE+1) + CENTERJSAMPLE) * sizeof(JSAMPLE));
+  if (table == NULL)
+    return;
   table += (MAXJSAMPLE+1);	/* allow negative subscripts of simple table */
   cinfo->sample_range_limit = table;
   /* First segment of "simple" table: limit[x] = 0 for x < 0 */
@@ -220,6 +222,9 @@ void build_ycc_rgb_table (j_decompress_ptr cinfo)
   cinfo->upsample.Cb_b_tab = (int *) smalloc(cinfo,(MAXJSAMPLE+1) * sizeof(int));
   cinfo->upsample.Cr_g_tab = (INT32 *) smalloc(cinfo,(MAXJSAMPLE+1) * sizeof(INT32));
   cinfo->upsample.Cb_g_tab = (INT32 *) smalloc(cinfo,(MAXJSAMPLE+1) * sizeof(INT32));
+  /* smalloc() sets the error code if one of the tables is missing. */
+  if (cinfo->error != NO_ERROR)
+    return;
 
   for (i = 0, x = -CENTERJSAMPLE; i <= MAXJSAMPLE; i++, x++) {
     /* i is the actual input pixel value, in the range 0..MAXJSAMPLE */
@@ -366,6 +371,8 @@ void jinit_inverse_dct (j_decompress_ptr cinfo)
        ci++, compptr++) {
     /* Allocate and pre-zero a multiplier table for each component */
     compptr->dct_table = smalloc(cinfo, sizeof(multiplier_table));
+    if (compptr->dct_table == NULL)
+      return;
     jzero_far(compptr->dct_table, sizeof(multiplier_table));
     /* Mark multiplier table not yet set up for any method */
     cinfo->idct.cur_method[ci] = -1;
@@ -490,6 +497,8 @@ JQUANT_TBL * jpeg_alloc_quant_table (j_decompress_ptr cinfo)
   JQUANT_TBL *tbl;
 
   tbl = (JQUANT_TBL *) smalloc(cinfo,sizeof(JQUANT_TBL));
+  if (tbl == NULL)
+    return NULL;
   tbl->sent_table = FALSE;	/* make sure this is false in any new table */
 
   return tbl;
@@ -501,6 +510,8 @@ JHUFF_TBL * jpeg_alloc_huff_table (j_decompress_ptr cinfo)
   JHUFF_TBL *tbl;
 
   tbl = (JHUFF_TBL *) smalloc(cinfo,sizeof(JHUFF_TBL));
+  if (tbl == NULL)
+    return NULL;
   tbl->sent_table = FALSE;	/* make sure this is false in any new table */
 
   return tbl;
@@ -735,6 +746,8 @@ Boolean get_sof (j_decompress_ptr cinfo, Boolean is_prog, Boolean is_arith)
 
   if (cinfo->comp_info == NULL)	/* do only once, even if suspend */
     cinfo->comp_info = (jpeg_component_info *) smalloc( cinfo, cinfo->num_components * sizeof(jpeg_component_info));
+  if (cinfo->comp_info == NULL)
+    return FALSE;
 
   for (ci = 0, compptr = cinfo->comp_info; ci < cinfo->num_components;
        ci++, compptr++) {
@@ -1037,6 +1050,8 @@ Boolean get_dht (j_decompress_ptr cinfo)
 
     if (*htblptr == NULL)
       *htblptr = jpeg_alloc_huff_table(cinfo);
+    if (*htblptr == NULL)
+      return FALSE;
 
     memcpy((void *)(*htblptr)->bits, (const void *) bits, sizeof((*htblptr)->bits));
     memcpy((void*)(*htblptr)->huffval, (const void *)huffval, sizeof((*htblptr)->huffval));
@@ -1074,6 +1089,8 @@ Boolean get_dqt (j_decompress_ptr cinfo)
     if (cinfo->quant_tbl_ptrs[n] == NULL)
       cinfo->quant_tbl_ptrs[n] = jpeg_alloc_quant_table(cinfo);
     quant_ptr = cinfo->quant_tbl_ptrs[n];
+    if (quant_ptr == NULL)
+      return FALSE;
 
 /* since we're accessing the only global constant here, we have to switch dgroup */
     PUSHDS;
@@ -1602,6 +1619,8 @@ void latch_quant_tables (j_decompress_ptr cinfo)
     }
     /* OK, save away the quantization table */
     qtbl = (JQUANT_TBL *) smalloc(cinfo, sizeof(JQUANT_TBL));
+    if (qtbl == NULL)
+      return;
     memcpy(qtbl, cinfo->quant_tbl_ptrs[qtblno], sizeof(JQUANT_TBL));
     compptr->quant_table = qtbl;
   }
@@ -1614,7 +1633,7 @@ void latch_quant_tables (j_decompress_ptr cinfo)
  */
 
 void jpeg_make_d_derived_tbl ( j_decompress_ptr cinfo, JHUFF_TBL * htbl,
-			       d_derived_tbl ** pdtbl)
+			       d_derived_tbl ** pdtbl, Boolean isDC)
 {
   d_derived_tbl *dtbl;
   int p, i, l, si;
@@ -1622,22 +1641,43 @@ void jpeg_make_d_derived_tbl ( j_decompress_ptr cinfo, JHUFF_TBL * htbl,
   char huffsize[257];
   unsigned int huffcode[257];
   unsigned int code;
+  INT32 codesLeft;
 
   /* Allocate a workspace if we haven't already done so. */
   if (*pdtbl == NULL)
     *pdtbl = (d_derived_tbl *) smalloc(cinfo, sizeof(d_derived_tbl));
   dtbl = *pdtbl;
+  if (dtbl == NULL)
+    return;
   dtbl->pub = htbl;		/* fill in back link */
 
   /* Figure C.1: make table of Huffman code length for each symbol */
   /* Note that this is in code-length order. */
 
   p = 0;
+  codesLeft = 1;
   for (l = 1; l <= 16; l++) {
+    /* Each length has a limited number of codes. */
+    /* Too many codes cause writes after the end of the lookahead tables. */
+    codesLeft = (codesLeft << 1) - htbl->bits[l];
+    if (codesLeft < 0) {
+      set_error(cinfo,JERR_DHT_COUNTS);
+      return;
+    }
     for (i = 1; i <= (int) htbl->bits[l]; i++)
       huffsize[p++] = (char) l;
   }
   huffsize[p] = 0;
+
+  /* A DC symbol is a bit count and an index into the jdhuff_extend tables. */
+  if (isDC) {
+    for (i = 0; i < p; i++) {
+      if (htbl->huffval[i] > 15) {
+        set_error(cinfo,JERR_DHT_COUNTS);
+        return;
+      }
+    }
+  }
 
   /* Figure C.2: generate the codes themselves */
   /* Note that this is in code-length order. */
@@ -1730,9 +1770,9 @@ void start_pass_huff_decoder (j_decompress_ptr cinfo)
     /* Compute derived values for Huffman tables */
     /* We may do this more than once for a table, but it's not expensive */
     jpeg_make_d_derived_tbl(cinfo, cinfo->dc_huff_tbl_ptrs[dctbl],
-			    & cinfo->entropy.dc_derived_tbls[dctbl]);
+			    & cinfo->entropy.dc_derived_tbls[dctbl], TRUE);
     jpeg_make_d_derived_tbl(cinfo, cinfo->ac_huff_tbl_ptrs[actbl],
-			    & cinfo->entropy.ac_derived_tbls[actbl]);
+			    & cinfo->entropy.ac_derived_tbls[actbl], FALSE);
     /* Initialize DC predictions to 0 */
     cinfo->entropy.saved.last_dc_val[ci] = 0;
   }
@@ -1838,6 +1878,10 @@ void master_selection (j_decompress_ptr cinfo)
   jinit_d_coef_controller(cinfo, use_c_buffer);
 
   jinit_d_main_controller(cinfo, FALSE /* never need full buffer here */);
+
+  /* Stop here if a module above failed. Its buffers can be missing. */
+  if (cinfo->error != NO_ERROR)
+    return;
 
   /* Initialize input side of decompressor to consume first scan. */
   start_input_pass(cinfo);

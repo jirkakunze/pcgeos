@@ -526,6 +526,10 @@ int  _pascal jpeg_read_header (j_decompress_ptr cinfo)
       return 0;
   }
 
+  /* The input buffer is missing if fjpeg_stdio_src() failed. */
+  if (cinfo->error != NO_ERROR)
+    return 0;
+
   retcode = jpeg_consume_input(cinfo);
 
   switch (retcode) {
@@ -537,6 +541,10 @@ int  _pascal jpeg_read_header (j_decompress_ptr cinfo)
     retcode = 0;
     break;
   }
+
+  /* The setup after the SOS marker can fail but has no return value. */
+  if (cinfo->error != NO_ERROR)
+    retcode = 0;
   return retcode;
 }
 
@@ -722,15 +730,17 @@ void _pascal fjpeg_stdio_src (j_decompress_ptr cinfo, FILE * infile)
  * If a multipass operating mode was selected, this will do all but the
  * last pass, and thus may take a great deal of time.
  *
- * Returns FALSE if suspended.  The return value need be inspected only if
- * a suspending data source is used.
+ * Returns FALSE if an error occurred.  cinfo->error then has the error code.
  */
 
 Boolean _pascal fjpeg_start_decompress (j_decompress_ptr cinfo)
 {
   if (cinfo->global_state == DSTATE_READY) {
     /* First call: initialize master control, select active modules */
-    master_selection(cinfo);
+    if (cinfo->error == NO_ERROR)
+      master_selection(cinfo);
+    if (cinfo->error != NO_ERROR)
+      return FALSE;
     if (cinfo->buffered_image) {
       /* No more work here; expecting jpeg_start_output next */
       cinfo->global_state = DSTATE_BUFIMAGE;
@@ -813,6 +823,10 @@ JDIMENSION _pascal fjpeg_read_scanlines (j_decompress_ptr cinfo,
     word rowSize;
     int ci, i, rowCount;
 
+    /* The decoder tables or the row buffer of the client can be missing. */
+    if (cinfo->error != NO_ERROR) {
+        return 0;
+    }
     if (cinfo->main.bufferH[0] == NullHandle) {
         set_error(cinfo, cinfo->global_state == DSTATE_SCANNING ?
                   JERR_MEMFULL : JERR_BAD_STATE);
