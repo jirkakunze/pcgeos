@@ -112,6 +112,10 @@ Other helpful pieces of information:
 %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%@
 include ansicGeode.def
 
+if SUPPORT_32BIT_DATA_REGS
+.386		; For CopyBytes and StoreBytes
+endif
+
 	SetGeosConvention
 
 ;RESIDENT	segment	word	public	'CODE'
@@ -1337,13 +1341,9 @@ StreamWrite	proc	near
 doWrite:
 	ornf	es:[_mode], mask FM_DIRTY or mask FM_WRITE
 	mov	di, es:[_next]		; destination => ES:DI
-	shr	cx, 1			; # of words => CX
-	jnc	evenWrite		; if even, jump
-	movsb	
+	CopyBytes			; write the data into the buffer
 	clc				; clear carry so will not be 
 					; detected as an error
-evenWrite:
-	rep	movsw			; else write all of the words
 	mov	es:[_next], di		; update next offset &
 	mov	es:[_bend], di		; end of data offset
 done:
@@ -1430,11 +1430,7 @@ doRead:
 	mov	si, ds:[_next]		; start of data => DS:SI
 	push	cx
 	jcxz	doneRead		; if no data in buffer, skip read
-	shr	cx, 1			; # of words => CX
-	jnc	evenRead		; if even, jump
-	movsb
-evenRead:
-	rep	movsw
+	CopyBytes			; copy the data from the buffer
 	mov	ds:[_next], si		; update _next offset
 
 	; We've done the read. See if we need to do any more

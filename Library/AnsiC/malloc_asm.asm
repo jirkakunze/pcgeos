@@ -66,6 +66,10 @@ NOTES:
 %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%@
 include ansicGeode.def
 
+if SUPPORT_32BIT_DATA_REGS
+.386		; For CopyBytes and StoreBytes
+endif
+
 
 ;RESIDENT	segment	word	public	'CODE'
 ;MAINCODE	segment	word	public	'CODE'
@@ -470,7 +474,7 @@ EC <	ERROR_Z	GEO_MALLOC_PASSED_SIZE_OF_ZERO				>
 	mov	ax, MALLOC_SMALL_BLOCK_SIZE
 	mov	bx, geodeHan
 	call	MemAllocFixed		;Try to allocate new lmem block.
-	jc	errRet			;If unsuccessful, branch to exit.
+	LONG jc	errRet			;If unsuccessful, branch to exit.
 	mov	ax, LMEM_TYPE_GENERAL
 	mov	dx, size LMemBlockHeader
 	mov	di, mask LMF_NO_HANDLES or mask LMF_NO_ENLARGE or mask LMF_RETURN_ERRORS
@@ -534,11 +538,7 @@ zinitAndExit:				;
 	xchg	di, ax
 	clr	ax
 	mov	cx, blockSize
-	shr	cx, 1
-	jnc	80$
-	stosb	
-80$:
-	rep	stosw
+	StoreBytes
 	pop	es, ax			;DX:AX <- pointer to block
 exit:	
 	.leave
@@ -674,11 +674,11 @@ _ReAlloc	proc	far	blockPtr:fptr, newSize:word, geodeHan:hptr
 
 	mov	cx, newSize
 	tst	blockPtr.high	;If null block ptr, pass off to malloc()
-	jz	doMalloc	;
+	LONG jz	doMalloc	;
 	jcxz	doFree		;If zero new size, pass off to free()
 	mov	ds, blockPtr.high
 	cmp	blockPtr.low, LARGE_BLOCK_OFFSET;If large block, use
-	je	largeBlockReAlloc		; appropriate realloc method
+	LONG je	largeBlockReAlloc		; appropriate realloc method
 
 ;	If this is a "small" block, then try to LMemReAlloc it. If that fails,
 ;	then try malloc-ing a new block, and copying the data over.
@@ -726,11 +726,7 @@ EC <	cmp	cx, newSize						>
 EC <	ERROR_AE	LMEM_REALLOC_FAILED_WHEN_MAKING_CHUNK_SMALLER	>
 	mov	es, dx
 	mov	di, ax
-	shr	cx, 1
-	jnc	10$
-	movsb
-10$:
-	rep	movsw
+	CopyBytes
 
 ;	Free the old block up.
 

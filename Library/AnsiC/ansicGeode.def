@@ -58,3 +58,50 @@ include localize.def
 DefLib ansic.def
 include ansicErrors.def
 
+include product.def
+
+;------------------------------------------------------------------------------
+; CopyBytes: copy CX bytes from DS:SI to ES:DI, forward. CX is 0 on return.
+;------------------------------------------------------------------------------
+CopyBytes	macro
+	local	done
+if SUPPORT_32BIT_DATA_REGS
+		push	cx
+		shr	cx, 2		; number of dwords
+		rep	movsd
+		pop	cx
+		and	cx, 3		; remaining bytes
+		rep	movsb
+else
+		shr	cx, 1		; number of words
+		rep	movsw
+		jnc	done
+		movsb			; odd byte
+done:
+endif
+endm
+
+;------------------------------------------------------------------------------
+; StoreBytes: store CX bytes at ES:DI. Pass AL = AH = value. CX is 0 on return.
+; The high word of EAX is destroyed if SUPPORT_32BIT_DATA_REGS is set.
+;------------------------------------------------------------------------------
+StoreBytes	macro
+	local	done
+if SUPPORT_32BIT_DATA_REGS
+		push	ax		; copy AX to the high word of EAX
+		push	ax
+		pop	eax
+		push	cx
+		shr	cx, 2		; number of dwords
+		rep	stosd
+		pop	cx
+		and	cx, 3		; remaining bytes
+		rep	stosb
+else
+		shr	cx, 1		; number of words
+		rep	stosw
+		jnc	done
+		stosb			; odd byte
+done:
+endif
+endm

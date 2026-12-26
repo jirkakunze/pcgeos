@@ -104,7 +104,9 @@ WCC_TEXT        SEGMENT BYTE PUBLIC 'CODE'
 ;	dx:ax	qoutient
 ;	cx:bx	remainder
 ;
-; Note: This is a temporary implementation. This function must be reimplemented in 8086 assembler instructions.
+; Note: The path without 32-bit data registers is the Open Watcom runtime code.
+
+if SUPPORT_32BIT_DATA_REGS
 
 	.386
 	__U4D proc far
@@ -131,6 +133,114 @@ WCC_TEXT        SEGMENT BYTE PUBLIC 'CODE'
 	ret
 	__U4D endp
 
+else	; not SUPPORT_32BIT_DATA_REGS
+
+	__U4D proc far
+
+	or	cx, cx			; is the divisor a 16-bit value?
+	jne	noteasy
+	dec	bx			; divide by 1: quotient = dividend
+	jz	done
+	inc	bx			; restore divisor
+	cmp	bx, dx			; does the quotient fit in 16 bits?
+	ja	lowpart
+
+	mov	cx, ax			; save low word of dividend
+	mov	ax, dx			; divide high word of dividend first
+	sub	dx, dx
+	div	bx
+	xchg	ax, cx			; cx = high quotient, ax = low dividend
+
+lowpart:
+	div	bx			; calculate low word of quotient
+	mov	bx, dx			; cx:bx = remainder
+	mov	dx, cx			; dx = high word of quotient
+	sub	cx, cx
+	ret
+
+noteasy:
+	cmp	cx, dx			; compare divisor with dividend
+	jb	smaller
+	jne	greater
+	cmp	bx, ax
+	ja	greater
+	sub	ax, bx			; same high words: quotient = 1
+	mov	bx, ax			; cx:bx = remainder
+	sub	cx, cx
+	sub	dx, dx
+	mov	ax, 1
+	ret
+
+greater:				; divisor > dividend: quotient = 0
+	sub	cx, cx
+	sub	bx, bx
+	xchg	ax, bx			; cx:bx = dividend
+	xchg	dx, cx
+	ret
+
+smaller:				; the quotient fits in 16 bits
+	push	bp
+	push	si
+	sub	si, si			; si = quotient
+	mov	bp, si			; bp = shift count
+
+moveup:					; shift divisor up to the dividend
+	shl	bx, 1
+	rcl	cx, 1
+	jc	backup
+	inc	bp
+	cmp	cx, dx
+	jb	moveup
+	ja	divlup
+	cmp	bx, ax
+	jbe	moveup
+
+divlup:
+	clc
+
+loop1:
+	rcl	si, 1			; shift bit into quotient
+	dec	bp
+	js	donediv
+
+backup:
+	rcr	cx, 1			; divisor /= 2
+	rcr	bx, 1
+	sub	ax, bx			; dividend -= divisor
+	sbb	dx, cx
+	cmc				; carry set if the divisor fits
+	jc	loop1
+
+loop2:
+	shl	si, 1			; shift 0 into quotient
+	dec	bp
+	js	toomuch
+	shr	cx, 1			; divisor /= 2
+	rcr	bx, 1
+	add	ax, bx			; dividend += divisor
+	adc	dx, cx
+	jnc	loop2
+	jmp	loop1
+
+toomuch:				; restore the remainder
+	add	ax, bx
+	adc	dx, cx
+
+donediv:
+	mov	bx, ax			; cx:bx = remainder
+	mov	cx, dx
+	mov	ax, si			; dx:ax = quotient
+	xor	dx, dx
+	pop	si
+	pop	bp
+
+done:
+	ret
+
+	__U4D endp
+
+endif	; SUPPORT_32BIT_DATA_REGS
+
 ; __I4D
 ;
 ; Divide two 32 bit signed integers.
@@ -143,8 +253,10 @@ WCC_TEXT        SEGMENT BYTE PUBLIC 'CODE'
 ;	dx:ax	qoutient
 ;	cx:bx	remainder
 ;
-; Note: This is a temporary implementation. This function must be reimplemented in 8086 assembler instructions.
-	
+; Note: The path without 32-bit data registers is the Open Watcom runtime code.
+
+if SUPPORT_32BIT_DATA_REGS
+
 	.386
 	__I4D proc far
 
@@ -170,6 +282,56 @@ WCC_TEXT        SEGMENT BYTE PUBLIC 'CODE'
 	ret
 	__I4D endp
 
+else	; not SUPPORT_32BIT_DATA_REGS
+
+	__I4D proc far
+
+	or	dx, dx			; check sign of dividend
+	js	divneg
+	or	cx, cx			; check sign of divisor
+	js	negdivisor
+	jmp	__U4D			; both positive, __U4D returns to caller
+
+negdivisor:				; dividend >= 0, divisor < 0
+	neg	cx
+	neg	bx
+	sbb	cx, 0
+	call	__U4D
+	neg	dx			; negate quotient
+	neg	ax
+	sbb	dx, 0
+	ret
+
+divneg:					; dividend < 0
+	neg	dx
+	neg	ax
+	sbb	dx, 0
+	or	cx, cx			; check sign of divisor
+	jns	negres
+
+	neg	cx			; dividend < 0, divisor < 0
+	neg	bx
+	sbb	cx, 0
+	call	__U4D
+	neg	cx			; negate remainder
+	neg	bx
+	sbb	cx, 0
+	ret
+
+negres:					; dividend < 0, divisor >= 0
+	call	__U4D
+	neg	cx			; negate remainder
+	neg	bx
+	sbb	cx, 0
+	neg	dx			; negate quotient
+	neg	ax
+	sbb	dx, 0
+	ret
+
+	__I4D endp
+
+endif	; SUPPORT_32BIT_DATA_REGS
+
 
 ; __CHP
 ;
@@ -180,7 +342,7 @@ WCC_TEXT        SEGMENT BYTE PUBLIC 'CODE'
 	.enter
 
 	mov bp, sp
-	push 0000h					;allocate 2byte on stack
+	sub sp, 2					;allocate 2byte on stack
 	fstcw -2[bp]				;store fpu control word
 	fwait
 	mov ax, -2[bp]				;store old fpu control word in ax

@@ -51,10 +51,9 @@ DESCRIPTION:
 include	ansicGeode.def
 include	geos.def
 include	ec.def
-include product.def
 
 if SUPPORT_32BIT_DATA_REGS
-.386		; For memcpy
+.386		; For CopyBytes and StoreBytes
 endif
 
 STRINGCODE	segment	word	public	'CODE'
@@ -360,20 +359,7 @@ MEMCPY	proc	far	dest:fptr, source:fptr, count:word
 	lds	si, source		; DS:SI = source string.
 	mov	cx, count		; CX = count.
 	jcxz	exit			; Exit iff *no* number of chars...
-	shr	cx			; Word-sized moves please.
-if SUPPORT_32BIT_DATA_REGS
-	lahf				; Save carry flag for odd byte move
-	shr	cx			; DWord-sized moves please.
-	rep	movsd			; Move it!
-	jnc	noWords			; Carry flag set from second shr.
-	movsw				; Copy the odd word
-noWords:
-	sahf				; Restore carry flag from first shr.
-else
-	rep	movsw			; Move it!
-endif
-	jnc	exit			; Carry flag set from shr above.
-	movsb				; Move odd byte if necessary.
+	CopyBytes			; Move it!
 exit:
 	mov	dx, es			; Return ptr to dest in DX:AX.
 	mov	ax, dest.offset
@@ -488,10 +474,7 @@ backward:
 	jmp	exit
 
 forward:
-	shr	cx			; Word-sized moves please.
-	rep	movsw			; Move it!
-	jnc	exit			; Carry flag set from shr above.
-	movsb				; Move odd byte if necessary.
+	CopyBytes			; Move it!
 exit:
 	.leave
 	ret
@@ -578,10 +561,7 @@ MEMSET	proc	far	target:fptr, value:word, count:word
 	jcxz	exit			; Bail iff no bytes to write.
 	mov	ax, value		; AL = (unsigned char) value;
 	mov	ah, al			; Duplicate value for setting...
-	shr	cx			; ...by word sized writes.
-	rep	stosw			; Write it!
-	jnc	exit			; Skip odd byte move if not needed.
-	stosb				; Store odd byte.
+	StoreBytes			; Write it!
 exit:
 	mov_trash	ax, dx		; ES:AX = String to set.
 	mov	dx, es			; DX:AX = String to set.
