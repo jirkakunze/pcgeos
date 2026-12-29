@@ -748,10 +748,6 @@ literal:
 			if (flags & NDIGITS) {
 				if (flags & EXPOK) {
 					/* no digits at all */
-				        while (p > buf) {
-					        inp--;
-						inr++;
-					}
 					goto match_failure;
 				}
 				/* just a bad exponent (e and maybe sign) */
