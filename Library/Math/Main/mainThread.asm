@@ -539,6 +539,11 @@ FXIP <	call	MemDerefES			;es = dgroup		>
 	clr	bx
 	call	ThreadGetInfo
 	mov_tr	dx, ax	
+	; force a context switch, so an outer FloatInit gets its state back
+	cmp	dx, es:[currentThread]
+	jne	delete
+	clr	es:[currentThread]
+delete:
 	call	MathThreadListDelete	
 	mov	bx, es:[idataSem]
 	call	ThreadVSem	
