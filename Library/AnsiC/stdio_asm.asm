@@ -765,7 +765,7 @@ PASS:		buffer	= {fptr} Source buffer for data
 
 RETURN:		AX	= Number of elements written (if successful)
 			- or -
-		AX	= 0 (write error occurred)
+		AX	= 0 (write error occurred, or itSize or nItems is 0)
 
 DESTROYED:	BX, CX, DX
 
@@ -812,6 +812,7 @@ doWrite:
 EC <	tst	dx			; this had better be zero	>
 EC <	ERROR_NZ ERROR_ANSIC_CANT_WRITE_MORE_THAN_64K_BYTES_AT_ONCE	>
 	mov_tr	cx, ax			; # of bytes to write => CX
+	jcxz	error			; nothing to write, so return 0
 	call	StreamWrite		; go write that data
 	jc	error			; jump if error
 	mov	ax, nItems		; # of items written => AX

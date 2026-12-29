@@ -194,6 +194,10 @@ ATUpdateTests(void)
     if (ok) {
         ok = (fwrite("0123456789", 5, 2, fP) == 2);
         fseek(fP, 2, SEEK_SET);
+        ATCheck("fwrite, item size 0", fwrite("ab", 0, 5, fP) == 0);
+        ATCheck("fwrite, 0 items", fwrite("ab", 5, 0, fP) == 0);
+        ATCheck("fwrite of nothing keeps the position", ftell(fP) == 2);
+        /* reading is still possible, because nothing was written */
         if (fread(buf, 1, 3, fP) != 3 || memcmp(buf, "234", 3) != 0) ok = FALSE;
         fseek(fP, 5, SEEK_SET);
         if (fwrite("ab", 1, 2, fP) != 2) ok = FALSE;
