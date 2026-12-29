@@ -894,9 +894,10 @@ done:
 	call	StreamUnlockV
 	mov	ax, itSize		; item size => AX
 	xchg	ax, cx			; bytes read => AX, item size => CX
+	jcxz	exit			; item size 0, so AX is already 0
 	clr	dx
 	div	cx			; # of items read => AX
-
+exit:
 	.leave
 	ret
 fread	endp

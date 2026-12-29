@@ -169,6 +169,11 @@ ATReadTests(void)
     ATCheck("fread counts full items", fread(buf, 4, 5, fP) == 2 &&
             memcmp(buf, "ab\ncdef\nxy", 10) == 0);
     ATCheck("fread at the end", fread(buf, 1, 5, fP) == 0);
+    fseek(fP, 3, SEEK_SET);
+    buf[0] = 'z';
+    ATCheck("fread, item size 0", fread(buf, 0, 5, fP) == 0 && buf[0] == 'z');
+    ATCheck("fread, 0 items", fread(buf, 5, 0, fP) == 0 && buf[0] == 'z');
+    ATCheck("fread of nothing keeps the position", ftell(fP) == 3 && fgetc(fP) == 'c');
     ATCheck("fwrite on a stream for reading", fwrite("x", 1, 1, fP) == 0);
     fseek(fP, 0, SEEK_SET);
     fread(buf, 1, 10, fP);
@@ -287,7 +292,6 @@ ATDoFileTests(void)
     ATUpdateTests();
     ATHandleTests();
     ATFileScanTests();
-    ATSkip("B4", "fread with item size 0 divides by zero");
     ATSkip("B13", "modes a and b stop an EC system");
     ATSkip("B20", "fseek to an invalid position");
     FileDelete(AT_FILE1);
