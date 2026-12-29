@@ -434,6 +434,8 @@ SBCS <	stosb >
 DBCS <	stosw >
 	loop	5$
 exit:
+	mov	dx, es		;DX:AX <- ptr to dest string
+	mov	ax, destPtr.offset
 	.leave
 	ret
 10$:
@@ -1389,6 +1391,8 @@ strncpysbcs	proc	far	destPtr:fptr, sourcePtr:fptr, len:word
 	stosb 
 	loop	5$
 exit:
+	mov	dx, es		;DX:AX <- ptr to dest string
+	mov	ax, destPtr.offset
 	.leave
 	ret
 10$:

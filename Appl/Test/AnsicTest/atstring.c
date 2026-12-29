@@ -36,11 +36,13 @@ ATCopyTests(void)
     retP = strncpy(buf, "abc", 6);
     ATCheck("strncpy pads with zeros", memcmp(buf, "abc\0\0\0", 6) == 0 &&
             buf[6] == AT_GUARD);
-    ATKnown("B7", "strncpy returns the destination", retP == buf);
+    ATCheck("strncpy returns the destination", retP == buf);
     memset(buf, AT_GUARD, sizeof(buf));
-    strncpy(buf, "abcdef", 3);
-    ATCheck("strncpy cuts without terminator", memcmp(buf, "abc", 3) == 0 &&
-            buf[3] == AT_GUARD);
+    retP = strncpy(buf + 1, "abcdef", 3);
+    ATCheck("strncpy cuts without terminator", retP == buf + 1 &&
+            memcmp(buf + 1, "abc", 3) == 0 && buf[4] == AT_GUARD);
+    retP = strncpy(buf + 1, "xyz", 0);
+    ATCheck("strncpy, length 0", retP == buf + 1 && buf[1] == 'a');
 
     memset(buf, AT_GUARD, sizeof(buf));
     strcpy(buf, "ab");
