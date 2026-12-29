@@ -1,0 +1,172 @@
+/* Ansic Test: function tests for the ansic library. */
+/* The log goes to the text object ATLog and to ANSICTES.TXT in the DOCUMENT standard path. */
+/* Each line opens and closes the file, so the lines before a crash stay. */
+/* FAIL is a new error, "known" an error of the bug list (B...), FIXED a bug that is gone: */
+/* change ATKnown to ATCheck for FIXED lines, and ATSkip to a test when the bug is fixed. */
+
+@include <stdapp.goh>
+#include "atint.h"
+
+/* Process state: GenProcessClass has no instance data. */
+static word atPass;
+static word atFail;
+static word atKnown;
+static word atFixed;
+static word atSkip;
+
+@class ATProcessClass, GenProcessClass;
+    @message void MSG_AT_RUN_TESTS();
+@endc;
+
+@classdecl ATProcessClass, neverSaved;
+
+/* ATTENTION: UI and log texts are not localized; this is a developer test app. */
+
+@start AppResource;
+
+@object GenApplicationClass ATApp = {
+    GI_visMoniker = list { @ATTextMoniker };
+    GI_comp = @ATPrimary;
+    gcnList(MANUFACTURER_ID_GEOWORKS, GAGCNLT_WINDOWS) = @ATPrimary;
+}
+
+@visMoniker ATTextMoniker = "Ansic Test";
+
+@end AppResource;
+
+@start Interface;
+
+@object GenPrimaryClass ATPrimary = {
+    GI_comp = @ATButtons, @ATLog;
+    HINT_SIZE_WINDOW_AS_RATIO_OF_PARENT = {
+        SWSS_RATIO | PCT_70, SWSS_RATIO | PCT_70
+    };
+}
+
+@object GenInteractionClass ATButtons = {
+    GI_comp = @ATRunTests, @ATClearLog;
+    HINT_ORIENT_CHILDREN_HORIZONTALLY;
+}
+
+@object GenTriggerClass ATRunTests = {
+    GI_visMoniker = 'T', "Run Tests";
+    GTI_destination = process;
+    GTI_actionMsg = MSG_AT_RUN_TESTS;
+}
+
+/* Clear the text object only; ANSICTES.TXT stays. */
+@object GenTriggerClass ATClearLog = {
+    GI_visMoniker = 'C', "Clear Log";
+    GTI_destination = ATLog;
+    GTI_actionMsg = MSG_VIS_TEXT_DELETE_ALL;
+}
+
+@object GenTextClass ATLog = {
+    GI_attrs = @default | GA_READ_ONLY | GA_TARGETABLE;
+    GTXI_attrs = @default | GTA_INIT_SCROLLING;
+    GTXI_text = "";
+    ATTR_GEN_TEXT_SELECTABLE;
+    HINT_EXPAND_WIDTH_TO_FIT_PARENT;
+    HINT_EXPAND_HEIGHT_TO_FIT_PARENT;
+}
+
+@end Interface;
+
+/* Append one line to the text object and to the log file. */
+void
+ATLogF(const char *fmt, ...)
+{
+    char        line[AT_LINE_BUF];
+    va_list     args;
+    FileHandle  fh;
+    word        len;
+
+    va_start(args, fmt);
+    vsprintf(line, fmt, args);
+    va_end(args);
+    len = strlen(line);
+    EC_ERROR_IF(len > AT_LINE_BUF - 3, -1);
+
+    /* Use the kernel for the log file, not the stream functions under test. */
+    FilePushDir();
+    FileSetStandardPath(SP_DOCUMENT);
+    fh = FileCreate(AT_LOG_NAME, FILE_CREATE_NO_TRUNCATE | FCF_NATIVE |
+                    FILE_ACCESS_W | FILE_DENY_W, FILE_ATTR_NORMAL);
+    if (fh != NullHandle) {
+        line[len] = '\r';
+        line[len + 1] = '\n';
+        FilePos(fh, 0, FILE_POS_END);
+        FileWrite(fh, line, len + 2, FALSE);
+        FileClose(fh, FALSE);
+    }
+    FilePopDir();
+
+    line[len] = '\r';
+    line[len + 1] = '\0';
+    @call ATLog::MSG_VIS_TEXT_APPEND_PTR(line, 0);
+}
+
+void
+ATGroup(const char *nameP)
+{
+    ATLogF("");
+    ATLogF("[%s]", nameP);
+}
+
+void
+ATCheck(const char *nameP, Boolean ok)
+{
+    if (ok) {
+        atPass++;
+    } else {
+        atFail++;
+    }
+    ATLogF("%s  %s", ok ? "pass" : "FAIL", nameP);
+}
+
+void
+ATKnown(const char *bugP, const char *nameP, Boolean ok)
+{
+    if (ok) {
+        atFixed++;
+    } else {
+        atKnown++;
+    }
+    ATLogF("%s %s  %s", ok ? "FIXED" : "known", bugP, nameP);
+}
+
+void
+ATSkip(const char *bugP, const char *nameP)
+{
+    atSkip++;
+    ATLogF("skip  %s  %s", bugP, nameP);
+}
+
+@method ATProcessClass, MSG_AT_RUN_TESTS
+{
+    /* Start a new log file for each run; an error (no file yet) is not important. */
+    FilePushDir();
+    FileSetStandardPath(SP_DOCUMENT);
+    FileDelete(AT_LOG_NAME);
+
+    atPass = atFail = atKnown = atFixed = atSkip = 0;
+#if ERROR_CHECK
+    ATLogF("ansic tests, EC");
+#else
+    ATLogF("ansic tests, NC");
+#endif
+    ATDoStringTests();
+    ATDoMemoryTests();
+    ATDoStdlibTests();
+    ATDoLongTests();
+    ATDoFormatTests();
+    ATDoScanTests();
+    ATDoFileTests();
+    ATDoMathTests();
+
+    ATLogF("");
+    ATLogF("%u passed, %u failed, %u known, %u fixed, %u skipped",
+           atPass, atFail, atKnown, atFixed, atSkip);
+    ATLogF("");
+    FilePopDir();
+}
