@@ -38,7 +38,6 @@ entry	AnsiCEntry
 # Import kernel routine definitions
 # 
 library	geos
-library math
 #
 # Non-standard resources
 #

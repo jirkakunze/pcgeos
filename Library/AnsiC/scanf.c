@@ -42,6 +42,8 @@
 #include <file.h>
 #include <system.h>
 #include <stdarg.h>
+#include <library.h>
+#include <resource.h>
 #include <math.h>
 #include <Ansi/string.h>
 #include <Ansi/stdio.h>
@@ -72,7 +74,30 @@ typedef unsigned long u_quad_t;
 int _pascal vsscanf(const char *inp, char const *fmt0, va_list ap);
 static quad_t _near strtoq(const char *nptr, char **endptr, int base);
 static u_quad_t _near strtouq(const char *nptr, char **endptr, int base);
-static double _near _AsciiToDouble(const char *nptr, int len);
+static GeodeHandle _near _UseMathLibrary(void);
+static void _near _AsciiToReal(GeodeHandle mathLib, char *nptr, int len,
+			       void *result, word convertEntry);
+
+/* math is loaded only for %f/%e/%g, so its routines are called by entry number */
+#define	MATH_PROTO_MAJOR	7
+#define	MATH_PROTO_MINOR	0
+
+/* positions in math.gp, these are part of the math protocol */
+#define	MATH_ENTRY_ASCII_TO_FLOAT	108	/* FLOATASCIITOFLOAT */
+#define	MATH_ENTRY_GEOS80_TO_IEEE64	126	/* FLOATGEOS80TOIEEE64 */
+#define	MATH_ENTRY_GEOS80_TO_IEEE32	127	/* FLOATGEOS80TOIEEE32 */
+
+typedef Boolean _pascal pcfm_FloatAsciiToFloat(word flags, word len,
+				void *string, void *result, void *pf);
+typedef void _pascal pcfm_FloatGeos80ToIEEE(void *num, void *pf);
+
+/* the names are kept in the code segment, because dgroup is fixed */
+static const char __based(__segname("_CODE")) mathPermName[] = "math    ";
+#if ERROR_CHECK
+static const char __based(__segname("_CODE")) mathFileName[] = "mathec.geo";
+#else
+static const char __based(__segname("_CODE")) mathFileName[] = "math.geo";
+#endif
 
 #define UQUAD_MAX  4294967295
 #define UQUAD_MIN  0
@@ -215,6 +240,7 @@ vsscanf(const char *inp, char const *fmt0, va_list ap)
         ccfntype ccfn;          /* conversion function (strtoq/strtouq) */
         char ccltab[256];       /* character class table for %[...] */
         char buf[BUF];          /* buffer for numeric conversions */
+        GeodeHandle mathLib;    /* math library, or 0 if not needed yet */
 #ifdef DO_DBCS
         inr = strlensbcs(inp);
 #else
@@ -225,10 +251,11 @@ vsscanf(const char *inp, char const *fmt0, va_list ap)
         nread = 0;
         base = 0;               /* XXX just to keep gcc happy */
         ccfn = NULL;            /* XXX just to keep gcc happy */
+        mathLib = 0;
         for (;;) {
                 c = *fmt++;
                 if (c == 0)
-                        return (nassigned);
+                        goto match_failure;
                 if (isspace(c)) {
                         while (inr > 0 && isspace(*inp))
                                 nread++, inr--, inp++;
@@ -370,7 +397,8 @@ literal:
 		 * Disgusting backwards compatibility hacks.	XXX
 		 */
 		case '\0':	/* compat */
-			return (EOF);
+			nassigned = EOF;
+			goto match_failure;
 
 		default:	/* compat */
 			if (isupper(c))
@@ -737,16 +765,18 @@ literal:
 				inr++;
 			}
 			if ((flags & SUPPRESS) == 0) {
-				double res;
-
+				if (mathLib == 0) {
+					mathLib = _UseMathLibrary();
+					if (mathLib == 0)
+						goto match_failure;
+				}
 				*p = 0;
-				res = _AsciiToDouble(buf, p - buf + 1);
-				if (flags & LONGDBL)
-					*va_arg(ap, long double *) = res;
-				else if (flags & LONG)
-					*va_arg(ap, double *) = res;
-				else
-					*va_arg(ap, float *) = res;
+				/* long double has the same format as double */
+				_AsciiToReal(mathLib, buf, p - buf + 1,
+					va_arg(ap, void *),
+					(flags & (LONGDBL | LONG)) ?
+						MATH_ENTRY_GEOS80_TO_IEEE64 :
+						MATH_ENTRY_GEOS80_TO_IEEE32);
 				nassigned++;
 			}
 			nread += p - buf;
@@ -754,8 +784,11 @@ literal:
                 }
         }
 input_failure:
-        return (nassigned ? nassigned : -1);
+        if (nassigned == 0)
+                nassigned = -1;
 match_failure:
+        if (mathLib != 0)
+                GeodeFreeLibrary(mathLib);
         return (nassigned);
 }
 
@@ -1012,18 +1045,38 @@ strtoq(const char *nptr, char **endptr, int base)
 }
 
 
+/* Add a reference to math; the kernel also gives this thread a float stack */
+static GeodeHandle _near
+_UseMathLibrary(void)
+{
+    GeodeHandle mathLib;
+    GeodeLoadError err;
+
+    /* if math is in memory there is no need to open its file */
+    mathLib = GeodeUseLibraryPermName(mathPermName, MATH_PROTO_MAJOR,
+				      MATH_PROTO_MINOR, &err);
+    if (mathLib == 0) {
+	FilePushDir();
+	FileSetStandardPath(SP_SYSTEM);
+	mathLib = GeodeUseLibrary(mathFileName, MATH_PROTO_MAJOR,
+				  MATH_PROTO_MINOR, &err);
+	FilePopDir();
+    }
+    return mathLib;
+}
+
 /***********************************************************************
- *		             _AsciiToDouble
+ *		             _AsciiToReal
  ***********************************************************************
  *
- * SYNOPSIS:	    Convert an ASCII string to an IEEE64 double.
+ * SYNOPSIS:	    Convert an ASCII string to an IEEE64 or IEEE32 number.
  * CALLED BY:	    vsscanf
- * PASS:	    
+ * PASS:	    convertEntry = MATH_ENTRY_GEOS80_TO_IEEE64 or _IEEE32
  * RETURN:	    result of conversion, or undefined if error
  * SIDE EFFECTS:    
  *
  * STRATEGY:	    Call FloatAsciiToFloat
- *		    Call FloatGeos80ToIEEE64
+ *		    Call FloatGeos80ToIEEE64 or FloatGeos80ToIEEE32
  *
  * REVISION HISTORY:
  *	Name	Date		Description
@@ -1031,10 +1084,10 @@ strtoq(const char *nptr, char **endptr, int base)
  *	dhunter	7/14/00   	Initial Revision
  *
  ***********************************************************************/
-static double _near
-_AsciiToDouble(const char *nptr, int len)
+static void _near
+_AsciiToReal(GeodeHandle mathLib, char *nptr, int len, void *result,
+	     word convertEntry)
 {
-    double retval;
 #ifdef DO_DBCS
     TCHAR sbuf[50];
     word i, maxlen;
@@ -1048,11 +1101,14 @@ _AsciiToDouble(const char *nptr, int len)
     }
     sbuf[i] = 0;
 
-    FloatAsciiToFloat(FAF_PUSH_RESULT, maxlen, sbuf, NULL);
+    ((pcfm_FloatAsciiToFloat *)ProcCallFixedOrMovable_pascal)(
+	FAF_PUSH_RESULT, maxlen, sbuf, NULL,
+	ProcGetLibraryEntry(mathLib, MATH_ENTRY_ASCII_TO_FLOAT));
 #else
-
-    FloatAsciiToFloat(FAF_PUSH_RESULT, len, nptr, NULL);
+    ((pcfm_FloatAsciiToFloat *)ProcCallFixedOrMovable_pascal)(
+	FAF_PUSH_RESULT, len, nptr, NULL,
+	ProcGetLibraryEntry(mathLib, MATH_ENTRY_ASCII_TO_FLOAT));
 #endif
-    FloatGeos80ToIEEE64(&retval);
-    return retval;
-}	/* End of strtod.	*/
+    ((pcfm_FloatGeos80ToIEEE *)ProcCallFixedOrMovable_pascal)(
+	result, ProcGetLibraryEntry(mathLib, convertEntry));
+}
