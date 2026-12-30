@@ -128,6 +128,51 @@ ATReallocOne(word oldSize, word newSize)
     return ok;
 }
 
+/* realloc must fail and leave the block as it was. */
+static Boolean
+ATReallocFails(word oldSize, word newSize)
+{
+    byte    *blockP;
+    byte    *newP;
+    Boolean ok;
+
+    blockP = malloc(oldSize);
+    if (blockP == NULL) return FALSE;
+    ATFill(blockP, oldSize, 7);
+    newP = realloc(blockP, newSize);
+    ok = (newP == NULL && ATIsPattern(blockP, oldSize, 7));
+    free((newP != NULL) ? newP : blockP);
+    return ok;
+}
+
+/* 65518 bytes is the largest size; without a check larger sizes wrap to a tiny block. */
+static void
+ATHugeTests(void)
+{
+    byte    *blockP;
+    Boolean ok = TRUE;
+
+    blockP = malloc(65535U);
+    ATCheck("malloc(65535) gives NULL", blockP == NULL);
+    if (blockP != NULL) free(blockP);
+    ATCheck("realloc to 65535, small block", ATReallocFails(100, 65535U));
+    ATCheck("realloc to 65535, large block", ATReallocFails(1000, 65535U));
+    ATCheck("malloc above the limit", malloc(65519U) == NULL && malloc(65534U) == NULL);
+    ATCheck("realloc above the limit", ATReallocFails(100, 65519U) &&
+            ATReallocFails(1000, 65519U) && ATReallocFails(1000, 65534U));
+
+    /* the largest size may fail, but a block must be complete */
+    blockP = malloc(65518U);
+    if (blockP != NULL) {
+        blockP[0] = 1;
+        blockP[65517U] = 2;
+        ok = (blockP[0] == 1 && blockP[65517U] == 2);
+        free(blockP);
+    }
+    ATLogF("  malloc(65518) %s", (blockP != NULL) ? "gives a block" : "gives NULL");
+    ATCheck("malloc(65518)", ok);
+}
+
 static void
 ATMallocTests(void)
 {
@@ -146,10 +191,7 @@ ATMallocTests(void)
     if (blockP != NULL) {
         ATCheck("realloc to size 0 frees", realloc(blockP, 0) == NULL);
     }
-    /* The size wraps to 1 byte: free the block, but never write to it. */
-    blockP = malloc(65535U);
-    ATKnown("B11", "malloc(65535) gives NULL", blockP == NULL);
-    if (blockP != NULL) free(blockP);
+    ATHugeTests();
     free(NULL);
     ATCheck("free(NULL) does nothing", ATCallocOne(100) && ATCallocOne(1001));
 }

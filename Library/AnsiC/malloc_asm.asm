@@ -445,6 +445,7 @@ REVISION HISTORY:
 MALLOC_LARGE_THRESHOLD	equ	511
 MALLOC_SMALL_BLOCK_SIZE	equ	1024
 LARGE_BLOCK_OFFSET	equ	size hptr
+MALLOC_MAX_SIZE		equ	0fff0h - LARGE_BLOCK_OFFSET	;MemAlloc limit
 global _Malloc:far
 _Malloc	proc	far	blockSize:word, geodeHan:hptr, zinit:word
 	uses	ds, di, si
@@ -499,6 +500,8 @@ largeAlloc:
 ;	caller.
 
 
+	cmp	cx, MALLOC_MAX_SIZE
+	ja	errRet			;If too large, return NULL
 	add	cx, LARGE_BLOCK_OFFSET	;These blocks have the handle of the
 	xchg	ax, cx			; block at the start. Put size in AX.
 	mov	bx, geodeHan
@@ -678,6 +681,8 @@ _ReAlloc	proc	far	blockPtr:fptr, newSize:word, geodeHan:hptr
 	mov	cx, newSize
 	tst	blockPtr.high	;If null block ptr, pass off to malloc()
 	LONG jz	doMalloc	;
+	cmp	cx, MALLOC_MAX_SIZE
+	LONG ja	clrRet		;If too large, return NULL and keep the block
 	jcxz	doFree		;If zero new size, pass off to free()
 	mov	ds, blockPtr.high
 	cmp	blockPtr.low, LARGE_BLOCK_OFFSET;If large block, use
