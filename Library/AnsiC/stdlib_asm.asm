@@ -179,7 +179,7 @@ C DECLARATION	extern void
 		*_pascal bsearch(const void *key, const void *array,
 			         word count, word elementSize,
 			         int (*compare)(const void *, const void *));
-		(For XIP system, *compare() has to be fptr.)
+		(For XIP system, *compare() has to be vfptr.)
 
 DESTROYED:	bx, cx
  
@@ -226,11 +226,12 @@ EC <		ERROR_C	ERROR_BSEARCH_OVERFLOW			>
 	;
 	; Compare key to median element.
 	;
-		push	bx, cx, si, di
+		push	bx, cx, si, di, es
 		pushdw	key
-		push	es, di
-		call	compareCallback
-		pop	bx, cx, si, di
+		pushdw	esdi
+		pushdw	compareCallback
+		call	PROCCALLFIXEDORMOVABLE_PASCAL
+		pop	bx, cx, si, di, es
 	;
 	; Set up for next search loop.
 	;

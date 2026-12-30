@@ -1,8 +1,9 @@
-/* Tests for malloc, qsort, atoi, itoa and the 32-bit integer runtime. */
+/* Tests for malloc, qsort, bsearch, atoi, itoa and the 32-bit integer runtime. */
 #include "atint.h"
 
 #define AT_BLOCKS       40
 #define AT_SORT_COUNT   100
+#define AT_SEARCH_COUNT 20
 
 typedef struct {
     word    SR_key;
@@ -250,8 +251,71 @@ ATSortTests(void)
     qsort(nums, 1, sizeof(nums[0]), ATCompareInt);
     qsort(nums, 0, sizeof(nums[0]), ATCompareInt);
     ATCheck("qsort, 1 and 0 elements", nums[0] == 5 && nums[1] == 4);
-    ATSkip("B22", "bsearch loses ES in the callback");
-    ATSkip("B23", "bsearch calls a movable callback directly");
+}
+
+/*
+ * The first parameter is always the key, the second one an array element.
+ * The key is read last, so that ES has its segment on return.
+ */
+static int _pascal
+ATCompareKey(const void *keyP, const void *recP)
+{
+    word    n2 = ((const volatile ATSortRec *)recP)->SR_key;
+    word    n1 = *(const volatile word *)keyP;
+
+    return (n1 > n2) - (n1 < n2);
+}
+
+/* Search all numbers in and around the even numbers 0, 2, 4, ... */
+static Boolean
+ATSearchCount(const int *nums, word count)
+{
+    int     key;
+    int     *foundP;
+
+    for (key = -1; key <= (int)(2 * count); key++) {
+        foundP = bsearch(&key, nums, count, sizeof(nums[0]), ATCompareInt);
+        if ((key & 1) || key == (int)(2 * count)) {
+            if (foundP != NULL) return FALSE;
+        } else if (foundP != &nums[key / 2]) {
+            return FALSE;
+        }
+    }
+    return TRUE;
+}
+
+/* The callbacks are in a movable resource. */
+static void
+ATSearchTests(void)
+{
+    int         nums[AT_SEARCH_COUNT];
+    ATSortRec   recs[10];
+    ATSortRec   *recP;
+    word        *keyP;
+    word        i;
+    Boolean     ok = TRUE;
+
+    for (i = 0; i < AT_SEARCH_COUNT; i++) nums[i] = 2 * i;
+    ATCheck("bsearch, 0 and 1 elements", ATSearchCount(nums, 0) && ATSearchCount(nums, 1));
+    for (i = 2; i <= AT_SEARCH_COUNT; i++) {
+        if (!ATSearchCount(nums, i)) ok = FALSE;
+    }
+    ATCheck("bsearch, 2 to 20 numbers", ok);
+
+    for (i = 0; i < 10; i++) {
+        recs[i].SR_key = i * 3;
+        recs[i].SR_value = i * 100000UL;
+    }
+    /* the key is in another segment than the array */
+    keyP = malloc(sizeof(word));
+    ok = (keyP != NULL);
+    for (i = 0; ok && i < 10; i++) {
+        *keyP = i * 3;
+        recP = bsearch(keyP, recs, 10, sizeof(recs[0]), ATCompareKey);
+        if (recP != &recs[i] || recP->SR_value != i * 100000UL) ok = FALSE;
+    }
+    free(keyP);
+    ATCheck("bsearch, records and key in another segment", ok);
 }
 
 static Boolean
@@ -269,6 +333,7 @@ ATDoStdlibTests(void)
     ATGroup("stdlib");
     ATMallocTests();
     ATSortTests();
+    ATSearchTests();
 
     ATCheck("atoi", atoi("0") == 0 && atoi("123") == 123 && atoi("32767") == 32767 &&
             atoi("12ab") == 12 && atoi("ab") == 0);
