@@ -225,7 +225,6 @@ ATUpdateTests(void)
     }
     ATCheck("fflush, one stream and all streams", ok);
     ATCheck("w empties the old file", ATFileLen(AT_FILE2) == 5);
-    ATSkip("B15", "fflush(NULL) without open streams");
 
     ok = FALSE;
     fP = fopen(AT_FILE2, "r+V");
@@ -291,11 +290,13 @@ void
 ATDoFileTests(void)
 {
     ATGroup("streams");
+    ATCheck("fflush(NULL) without open streams", fflush(NULL) == 0);
     ATLargeFileTests();
     ATReadTests();
     ATUpdateTests();
     ATHandleTests();
     ATFileScanTests();
+    ATCheck("fflush(NULL) after all streams were closed", fflush(NULL) == 0);
     ATSkip("B13", "modes a and b stop an EC system");
     ATSkip("B20", "fseek to an invalid position");
     FileDelete(AT_FILE1);

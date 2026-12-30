@@ -1596,8 +1596,10 @@ StreamFlushAll	proc	near
 	; Loop through all of the stream buffers
 	;
 	clr	cx			; assume no errors
-	call	StreamGetHead		; stream buffer => BX
+	call	StreamGetHead		; stream buffer (or NULL) => BX
 nextLoop:
+	tst	bx			; no (more) streams ??
+	jz	finished		; then we're done
 	call	StreamPLock		; stream buffer => DS:0
 	call	StreamFlush		; flush the buffer
 	jnc	getNext
@@ -1606,12 +1608,12 @@ getNext:
 	mov	ax, ds:[_nextHandle]
 	call	StreamUnlockV
 	mov_tr	bx, ax			; next handle => BX
-	tst	bx			; if it's non-zero...
-	jnz	nextLoop		; then keep on looping
+	jmp	nextLoop
 
 	; We're done, except for returning the carry status. The
 	; carry is currently clear, becuase of the 'tst' above
 	;
+finished:
 	jcxz	done			; if no errors jump
 	stc				; else set the carry
 done:	
