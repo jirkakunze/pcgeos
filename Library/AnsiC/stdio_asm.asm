@@ -207,9 +207,7 @@ fopen	proc	far	filename:fptr, modeStr:fptr
 	jz	fileOpen		; else call FileOpen
 
 	mov	cx, FILE_ATTR_NORMAL
-	call	FileCreate
-	cmp	ax, ERROR_FILE_EXISTS
-	je	fileOpen		;use existing, discard contents  
+	call	FileCreate		;also opens & truncates existing files
 	jmp	checkCarry		;carry set if unsuccessful
 fileOpen:
 	call	FileOpen
@@ -219,15 +217,23 @@ checkCarry:
 	; We now have a file handle, so now need to allocate a stream
 	;
 	mov	dx, di			; FileMode => DX
+	mov	di, ax			; save the file handle
 	call	fdopen_local		;stream handle => DX:AX
-done:
-	.leave
-	ret
+	tst	ax
+	jnz	done
+
+	; No memory for the stream, so close the file again. AL is zero,
+	; so FileClose returns errors, which we ignore
+	;
+	mov	bx, di			; file handle => BX
+	call	FileClose
 
 	; Some sort of error occurred, so return NULL
 error:
 	clr	ax, dx			;return dx:ax= 0 if error
-	jmp	done
+done:
+	.leave
+	ret
 fopen	endp
 
 

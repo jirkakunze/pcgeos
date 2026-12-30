@@ -241,6 +241,30 @@ ATUpdateTests(void)
     }
 }
 
+static Boolean
+ATOpenFails(const char *modeP)
+{
+    FILE    *fP;
+
+    fP = fopen(AT_FILE2, modeP);
+    if (fP != NULL) {
+        /* do not close the file, because its handle may be wrong */
+        fdclose(fP);
+        return FALSE;
+    }
+    return TRUE;
+}
+
+static void
+ATOpenErrorTests(void)
+{
+    ATWriteFile(AT_FILE2, "abcde");
+    /* without V fopen creates GEOS files, but this is a DOS file */
+    ATCheck("fopen w, wrong file format", ATOpenFails("w"));
+    ATCheck("fopen r+, wrong file format", ATOpenFails("r+"));
+    ATCheck("failed fopen keeps the content", ATFileLen(AT_FILE2) == 5);
+}
+
 static void
 ATHandleTests(void)
 {
@@ -294,6 +318,7 @@ ATDoFileTests(void)
     ATLargeFileTests();
     ATReadTests();
     ATUpdateTests();
+    ATOpenErrorTests();
     ATHandleTests();
     ATFileScanTests();
     ATCheck("fflush(NULL) after all streams were closed", fflush(NULL) == 0);
