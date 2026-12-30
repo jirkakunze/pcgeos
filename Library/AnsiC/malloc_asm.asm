@@ -578,8 +578,8 @@ global _Free:far
 _Free	proc	far	blockPtr:fptr, geodeHan:hptr
 	uses	ds, di, si
 	.enter		
-EC <	tst	blockPtr.high						>
-EC <	ERROR_Z	NULL_PTR_PASSED_TO_GEO_FREE				>
+	tst	blockPtr.high			;Freeing NULL does nothing
+	jz	nullPtr
 	cmp	blockPtr.low, LARGE_BLOCK_OFFSET
 	jne	smallBlockFree
 
@@ -621,6 +621,9 @@ EC <	call	ECCountFreeBlocksOnMallocList	;			>
 EC <	cmp	dx, 2				;			>
 EC <	ERROR_A	MORE_THAN_ONE_FREE_MALLOC_BLOCK				>
 	jmp	freeAndRemoveBlock
+nullPtr:
+EC <	tst	blockPtr.low						>
+EC <	ERROR_NZ	NULL_PTR_PASSED_TO_GEO_FREE			>
 exit:
 	.leave
 	ret

@@ -150,7 +150,8 @@ ATMallocTests(void)
     blockP = malloc(65535U);
     ATKnown("B11", "malloc(65535) gives NULL", blockP == NULL);
     if (blockP != NULL) free(blockP);
-    ATSkip("B10", "free(NULL) stops an EC system");
+    free(NULL);
+    ATCheck("free(NULL) does nothing", ATCallocOne(100) && ATCallocOne(1001));
 }
 
 static int _pascal
