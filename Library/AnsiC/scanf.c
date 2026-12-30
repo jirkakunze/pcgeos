@@ -443,32 +443,16 @@ literal:
                         /* scan arbitrary characters (sets NOSKIP) */
                         if (width == 0)
                                 width = 1;
-                        if (flags & SUPPRESS) {
-                                size_t sum = 0;
-                                for (;;) {
-                                        if ((n = inr) < width) {
-                                                sum += n;
-                                                width -= n;
-                                                inp += n;
-                                                if (sum == 0)
-                                                        goto input_failure;
-						break;
-                                        } else {
-                                                sum += width;
-                                                inr -= width;
-                                                inp += width;
-                                                break;
-                                        }
-                                }
-                                nread += sum;
-                        } else {
-			        /* was bcopy */
-                                memcpy((void*) inp, va_arg(ap, char *), width);
-                                inr -= width;
-                                inp += width;
-                                nread += width;
+                        /* inr > 0 here, but the input may be shorter than width */
+                        if (width > inr)
+                                width = inr;
+                        if ((flags & SUPPRESS) == 0) {
+                                memcpy(va_arg(ap, char *), inp, width);
                                 nassigned++;
                         }
+                        inr -= width;
+                        inp += width;
+                        nread += width;
                         break;
 
                 case CT_CCL:

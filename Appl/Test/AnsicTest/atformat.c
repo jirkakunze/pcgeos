@@ -100,7 +100,7 @@ ATScanIntTests(void)
 static void
 ATScanTextTests(void)
 {
-    char    s1[12], s2[12], src[4];
+    char    s1[12], s2[12];
     int     n1;
 
     ATCheck("%s", sscanf("  abc def", "%s%s", s1, s2) == 2 &&
@@ -112,12 +112,32 @@ ATScanTextTests(void)
     ATCheck("%[^,]", sscanf("a b,c", "%[^,],%s", s1, s2) == 2 &&
             strcmp(s1, "a b") == 0 && strcmp(s2, "c") == 0);
     ATCheck("%[ without match", sscanf("123", "%[a-z]", s1) == 0);
+}
 
-    /* The bug copies into the source string: keep it in a local buffer. */
+static void
+ATScanCharTests(void)
+{
+    char    buf[12], src[12];
+    int     n1 = -1;
+
+    /* the sources are local, because %c wrote into them before B8 was fixed */
+    memset(buf, AT_GUARD, sizeof(buf));
     strcpy(src, "Q");
-    s1[0] = 'z';
-    s1[1] = AT_GUARD;
-    ATKnown("B8", "%c", sscanf(src, "%c", s1) == 1 && s1[0] == 'Q' && s1[1] == AT_GUARD);
+    ATCheck("%c", sscanf(src, "%c", buf) == 1 && buf[0] == 'Q' &&
+            buf[1] == AT_GUARD && src[0] == 'Q');
+    strcpy(src, " x");
+    ATCheck("%c does not skip spaces", sscanf(src, "%c%c", buf, buf + 1) == 2 &&
+            buf[0] == ' ' && buf[1] == 'x');
+    memset(buf, AT_GUARD, sizeof(buf));
+    strcpy(src, "abc7");
+    ATCheck("%3c", sscanf(src, "%3c%d", buf, &n1) == 2 && n1 == 7 &&
+            memcmp(buf, "abc", 3) == 0 && buf[3] == AT_GUARD);
+    memset(buf, AT_GUARD, sizeof(buf));
+    strcpy(src, "ab");
+    ATCheck("%5c, short input", sscanf(src, "%5c%c", buf, buf + 6) == 1 &&
+            memcmp(buf, "ab", 2) == 0 && buf[2] == AT_GUARD && buf[6] == AT_GUARD);
+    ATCheck("%*2c", sscanf("ab8", "%*2c%d", &n1) == 1 && n1 == 8);
+    ATCheck("%*5c, short input", sscanf("ab", "%*5c%d", &n1) == EOF);
 }
 
 void
@@ -126,4 +146,5 @@ ATDoScanTests(void)
     ATGroup("sscanf");
     ATScanIntTests();
     ATScanTextTests();
+    ATScanCharTests();
 }
