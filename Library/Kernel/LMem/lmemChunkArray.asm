@@ -441,10 +441,8 @@ EC <	pop	ds, si						>
 	; Also, prevent enumeration of an empty array.
 
 	mov	bx, ds:[si]
-	push	bx			
-	mov	bx, ds:[bx].CAH_count
-	cmp	startElement, bx
-	pop	bx			
+	mov	di, ds:[bx].CAH_count
+	cmp	startElement, di
 	jb	ok
 	jmp	done			; carry is clear 
 ok:	
@@ -479,14 +477,14 @@ ok:
 	; It's fixed size. We need to compute the offset to the current element
 	;
 	;
-	push	ax, cx				; Save passed values
+	push	ax				; Save passed value
 	mov	ax, startElement		; ax <- first element
 	call	ChunkArrayElementToPtr		; ds:di <- ptr to 1st element
-						; cx <- size
+						; cx unchanged (fixed size)
 	sub	di, bx				; di <- offset to element
 	mov	bx, ss:curSavedOffset		; ss:bx <- saved frame
 	mov	ss:[bx].SCOS_curOffset, di
-	pop	ax, cx				; Restore passed values
+	pop	ax				; Restore passed value
 	jmp	enumLoop
 	
 variableSized:
@@ -516,19 +514,15 @@ enumLoop:
 	; the front of the CAH_curOffset linked list, in case ChunkArray
 	; operations are done by the callback routine
 	;
-	push	ax, si
 EC <	call	ECCheckCurOffsetChain					>
-	mov	si, ds:[si]
-	mov	ax, ds:[si].CAH_curOffset		; ax = head of list
-	mov	bx, ss:curSavedOffset
-EC <	push	ss:[TPD_threadHandle]					>
-EC <	pop	ss:[bx].SCOS_thread					>
-	mov	ss:[bx].SCOS_next, ax			; attach at end
-	mov	ds:[si].CAH_curOffset, bx		; make us the list head
-	pop	ax, si
-
 	mov	di, ds:[si]			; ds:di = array
 	mov	bx, ss:curSavedOffset		; ss:bx <- saved frame
+EC <	push	ss:[TPD_threadHandle]					>
+EC <	pop	ss:[bx].SCOS_thread					>
+	push	ds:[di].CAH_curOffset			; attach old list
+	pop	ss:[bx].SCOS_next			;  at end
+	mov	ds:[di].CAH_curOffset, bx		; make us the list head
+
 	cmp	ds:[di].CAH_elementSize, 0
 	jnz	notVarSized
 
@@ -590,20 +584,17 @@ EC <	popf								>
 
 	;
 	; after calling the callback routine, remove our GAE_curOffset from
-	; the front of the CAH_curOffset linked list
+	; the front of the CAH_curOffset linked list, flags unchanged
 	;
-	push	ax, si
-	mov	bx, ss:curSavedOffset
-	mov	ax, ss:[bx].SCOS_next		; ax = previous head
 EC <	call	ECCheckCurOffsetChain					>
-	mov	si, ds:[si]
-	mov	ds:[si].CAH_curOffset, ax		; restore prev. head
-	pop	ax, si
+	mov	di, ds:[si]			; ds:di = array
+	mov	bx, ss:curSavedOffset		; ss:bx <- saved frame
+	push	ss:[bx].SCOS_next
+	pop	ds:[di].CAH_curOffset			; restore prev. head
 
 	jc	donePop				; if carry returned set, then
 						; done
 	push	ax, cx
-	mov	di, ds:[si]			; ds:di = array
 	ChunkSizePtr	ds, di, cx		; cx = end offset
 	mov	ax, ds:[di].CAH_elementSize
 	tst	ax
@@ -617,7 +608,6 @@ notZero:
 			; (if we deleted first item in callback routine,
 			;  this may go from negative to positive here)
 	dec	elementCount
-	mov	bx, ss:curSavedOffset
 	add	ss:[bx].SCOS_curOffset, ax
 	cmp	cx, ss:[bx].SCOS_curOffset
 	pop	ax, cx
