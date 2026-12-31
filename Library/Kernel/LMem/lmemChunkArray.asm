@@ -83,42 +83,39 @@ EC <	ERROR_Z	NULL_ELEMENT_PASSED_TO_CHUNK_ARRAY_ROUTINE		>
 	mov	dx, ds:[di].CAH_elementSize
 
 	cmp	ax, ds:[di].CAH_count
-	cmc
-	jae	common			;really a "jb", but inverted so that
-					;we branch with the carry set
+	jae	outOfBounds
 
-	; carry is clear
-
-	mov	ax, ds:[di].CAH_count
-	dec	ax
-	stc
-	jns	common			;=> elements in the array, so ok
-
-	; element size is 0, return CAH_offset (done specially so that it
-	; works for variable sized elements)
-
-	add	di, ds:[di].CAH_offset	;ds:di = first element
-	tst	dx
-	jnz	emptyDone
-	clr	cx
-emptyDone:
-	stc
-	jmp	done
-
-common:
-	pushf
 	tst	dx
 	jz	var
 	mul	dx
 	add	di, ds:[di].CAH_offset		;ds:di = first element
-	add	di, ax
-
-donePop:
-	popf
+	add	di, ax				;carry clear: the element is
+						; in the block
 done:
 EC <	call	ECCheckChunkArray					>
 	.leave
 	ret
+
+	; element number is out of bounds, return the last element and carry set
+
+outOfBounds:
+	mov	ax, ds:[di].CAH_count
+	dec	ax
+	js	empty
+	call	ChunkArrayElementToPtr		;ds:di = last element, cx = size
+	jmp	setCarry
+
+	; no elements, return CAH_offset (done specially so that it
+	; works for variable sized elements)
+
+empty:
+	add	di, ds:[di].CAH_offset	;ds:di = first element
+	tst	dx
+	jnz	setCarry
+	clr	cx
+setCarry:
+	stc
+	jmp	done
 
 	; variable sized elements
 
@@ -128,23 +125,21 @@ var:
 	shl	bx
 	add	bx, ds:[di].CAH_offset		;ds:bx = offset to element
 	add	bx, di
-	inc	ax
-	cmp	ax, ds:[di].CAH_count
-	jz	lastElement
-
-	mov	cx, ds:[bx][2]			;cx = offset of next element
-	jmp	varCommon
 
 	; last element - use size of chunk as offset to next
 
-lastElement:
 	ChunkSizePtr	ds, di, cx
+	inc	ax
+	cmp	ax, ds:[di].CAH_count
+	jz	varCommon
+
+	mov	cx, ds:[bx][2]			;cx = offset of next element
 
 varCommon:
 	sub	cx, ds:[bx]			;cx = size
-	add	di, ds:[bx]
+	add	di, ds:[bx]			;carry clear, see above
 	pop	bx
-	jmp	donePop
+	jmp	done
 
 ChunkArrayElementToPtr	endp
 
