@@ -76,7 +76,7 @@ REVISION HISTORY:
 
 -------------------------------------------------------------------------------@
 
-VMGrabHeaderBlk	proc	far	uses ax, bx
+VMGrabHeaderBlk	proc	far	uses ax
 	.enter
 EC<	call	VMCheckMemHandle					>
 
