@@ -408,7 +408,7 @@ REVISION HISTORY:
 %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%@
 
 UnlockHABlock	proc	far
-		uses	ax, bx, bp
+		uses	ax, bp
 		.enter
 	
 		pushf					; save everything
@@ -423,17 +423,16 @@ endif
 
 		; unlock the block and set/clear appropriate fields
 
-		mov	bp, ds				; save segment in bp
+		mov	bp, ds:[LMBH_handle]		; get mem handle
+		push	es
+		LoadVarSeg es, ax			; es -> handle table
 
-		mov	bx, ds:[LMBH_handle]		; get mem handle
-		LoadVarSeg ds, ax			; ds -> handle table
-		
 		;
 		; If the lock-count of this block is >1 then we don't do 
 		; anything. Someone else will be the last person to unlock
 		; this block.
 		;
-		cmp	ds:[bx].HM_lockCount, 1		; Check for more lockers
+		cmp	es:[bp].HM_lockCount, 1		; Check for more lockers
 		ja	justUnlock			; Branch if more
 
 		;
@@ -442,14 +441,12 @@ endif
 		; huge-array chain (vm handle) into the LMBH_handle field
 		; of the LMemBlockHeader.
 		;
-		and	ds:[bx].HM_flags, not mask HF_LMEM ; clr the LMem bit
-		mov	ds, bp				; ds -> block (again)
+		and	es:[bp].HM_flags, not mask HF_LMEM ; clr the LMem bit
 		mov	ax, ds:[HAB_next]		; get link to next blk
 		mov	ds:[LMBH_handle], ax		; stuff VMChain handle
 
 justUnlock:
-		mov	ds, bp				; Restore ds (jic)
-		mov	bp, bx				; pass handle in bp
+		pop	es				; before VMUnlock, EC code may null it
 		call	VMUnlock			; unlock the block
 		popf
 
