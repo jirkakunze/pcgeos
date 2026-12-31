@@ -3678,7 +3678,6 @@ countBlock:
 	mov	ax, es:[bx][HM_size]		;blks are < 65536 bytes
 	mov	cl,4			;shift left four times to multiply by
 	shl	ax,cl			;16 to get number of bytes
-	mov	cx,ax
 	pop	cx
 
 	add	bp, ax
