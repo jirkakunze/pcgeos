@@ -1,0 +1,3 @@
+GEODE           = hatest
+
+#include <$(SYSMAKEFILE)>

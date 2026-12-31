@@ -1,0 +1,164 @@
+/* HugeArray Test: function tests for the HugeArray routines of the kernel. */
+/* The log goes to the text object HATLog and to HATEST.TXT in the DOCUMENT standard path. */
+/* Each line opens and closes the file, so the lines before a crash stay. */
+
+@include <stdapp.goh>
+#include "hatint.h"
+
+/* VM file for the tests in DOCUMENT; deleted at the end */
+#define HAT_VM_NAME     "HATEST.VM"
+
+/* Process state: GenProcessClass has no instance data. */
+static word hatPass;
+static word hatFail;
+
+@class HATProcessClass, GenProcessClass;
+    @message void MSG_HAT_RUN_TESTS();
+@endc;
+
+@classdecl HATProcessClass, neverSaved;
+
+/* ATTENTION: UI and log texts are not localized; this is a developer test app. */
+
+@start AppResource;
+
+@object GenApplicationClass HATApp = {
+    GI_visMoniker = list { @HATTextMoniker };
+    GI_comp = @HATPrimary;
+    gcnList(MANUFACTURER_ID_GEOWORKS, GAGCNLT_WINDOWS) = @HATPrimary;
+}
+
+@visMoniker HATTextMoniker = "HugeArray Test";
+
+@end AppResource;
+
+@start Interface;
+
+@object GenPrimaryClass HATPrimary = {
+    GI_comp = @HATButtons, @HATLog;
+    HINT_SIZE_WINDOW_AS_RATIO_OF_PARENT = {
+        SWSS_RATIO | PCT_70, SWSS_RATIO | PCT_70
+    };
+}
+
+@object GenInteractionClass HATButtons = {
+    GI_comp = @HATRunTests, @HATClearLog;
+    HINT_ORIENT_CHILDREN_HORIZONTALLY;
+}
+
+@object GenTriggerClass HATRunTests = {
+    GI_visMoniker = 'T', "Run Tests";
+    GTI_destination = process;
+    GTI_actionMsg = MSG_HAT_RUN_TESTS;
+}
+
+/* Clear the text object only; HATEST.TXT stays. */
+@object GenTriggerClass HATClearLog = {
+    GI_visMoniker = 'C', "Clear Log";
+    GTI_destination = HATLog;
+    GTI_actionMsg = MSG_VIS_TEXT_DELETE_ALL;
+}
+
+@object GenTextClass HATLog = {
+    GI_attrs = @default | GA_READ_ONLY | GA_TARGETABLE;
+    GTXI_attrs = @default | GTA_INIT_SCROLLING;
+    GTXI_text = "";
+    ATTR_GEN_TEXT_SELECTABLE;
+    HINT_EXPAND_WIDTH_TO_FIT_PARENT;
+    HINT_EXPAND_HEIGHT_TO_FIT_PARENT;
+}
+
+@end Interface;
+
+/* Append one line to the text object and to the log file. */
+void
+HATLogF(const char *fmt, ...)
+{
+    char        line[HAT_LINE_BUF];
+    va_list     args;
+    FileHandle  fh;
+    word        len;
+
+    va_start(args, fmt);
+    vsprintf(line, fmt, args);
+    va_end(args);
+    len = strlen(line);
+    EC_ERROR_IF(len > HAT_LINE_BUF - 3, -1);
+
+    FilePushDir();
+    FileSetStandardPath(SP_DOCUMENT);
+    fh = FileCreate(HAT_LOG_NAME, FILE_CREATE_NO_TRUNCATE | FCF_NATIVE |
+                    FILE_ACCESS_W | FILE_DENY_W, FILE_ATTR_NORMAL);
+    if (fh != NullHandle) {
+        line[len] = '\r';
+        line[len + 1] = '\n';
+        FilePos(fh, 0, FILE_POS_END);
+        FileWrite(fh, line, len + 2, FALSE);
+        FileClose(fh, FALSE);
+    }
+    FilePopDir();
+
+    line[len] = '\r';
+    line[len + 1] = '\0';
+    @call HATLog::MSG_VIS_TEXT_APPEND_PTR(line, 0);
+}
+
+void
+HATCheck(const char *nameP, Boolean ok)
+{
+    if (ok) {
+        hatPass++;
+    } else {
+        hatFail++;
+    }
+    HATLogF("%s  %s", ok ? "pass" : "FAIL", nameP);
+}
+
+/* The kernel locks blocks in two ways: run all tests with both. */
+static void
+HATRunFile(Boolean singleThread)
+{
+    VMFileHandle    file;
+
+    HATLogF("");
+    HATLogF("[%s access]", singleThread ? "single thread" : "multiple thread");
+    file = VMOpen(HAT_VM_NAME, VMAF_FORCE_READ_WRITE, VMO_CREATE_TRUNCATE, 0);
+    if (file == NullHandle) {
+        HATCheck("create the VM file", FALSE);
+        return;
+    }
+    if (singleThread) {
+        VMSetAttributes(file, VMA_SINGLE_THREAD_ACCESS, 0);
+    } else {
+        VMSetAttributes(file, 0, VMA_SINGLE_THREAD_ACCESS);
+    }
+    HATDoUnlockTests(file);
+    HATLogF("elements of fixed size");
+    HATDoDataTests(file, TRUE);
+    HATLogF("elements of variable size");
+    HATDoDataTests(file, FALSE);
+    VMClose(file, FILE_NO_ERRORS);
+    FileDelete(HAT_VM_NAME);
+}
+
+@method HATProcessClass, MSG_HAT_RUN_TESTS
+{
+    /* Start a new log file for each run; an error (no file yet) is not important. */
+    FilePushDir();
+    FileSetStandardPath(SP_DOCUMENT);
+    FileDelete(HAT_LOG_NAME);
+
+    hatPass = hatFail = 0;
+#if ERROR_CHECK
+    HATLogF("HugeArray tests, EC");
+#else
+    HATLogF("HugeArray tests, NC");
+#endif
+    HATRunFile(TRUE);
+    HATRunFile(FALSE);
+
+    HATLogF("");
+    HATLogF("%u passed, %u failed", hatPass, hatFail);
+    HATLogF("");
+    FilePopDir();
+}
