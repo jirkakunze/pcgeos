@@ -2858,6 +2858,12 @@ VMCheckCompression	proc	far	uses ax, di
 	test	ds:[VMH_compressFlags], mask VMCF_NO_COMPRESS
 	jnz	done
 
+	; No assigned blocks => no free space in the file, and VMDoCompress
+	; would do nothing. Do not ask the file system for the size.
+
+	tst	ds:[VMH_numAssigned]
+	jz	done
+
 	call	FileSize			;dx:ax = file size
 
 	; Since VMDoCompress no longer immediately truncates the file after
@@ -2866,8 +2872,6 @@ VMCheckCompression	proc	far	uses ax, di
 	; in the file is assigned, subtract its length from the returned
 	; total file size. -dhunter 4/17/2000
 
-	tst	ds:[VMH_numAssigned]
-	jz	noLastAssigned		; no assigned blocks
 	push	bp
 	mov	bp, ds:[VMH_lastAssigned]
 	push	dx			; preserve across call
@@ -2877,7 +2881,6 @@ VMCheckCompression	proc	far	uses ax, di
 	subdw	dxax, ds:[bp].VMFBH_fileSize
 noLastAssignedPopBP:
 	pop	bp
-noLastAssigned:
 
 	push	bx
 	mov	bx, ds:[VMH_usedSize.low]
